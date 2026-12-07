@@ -310,7 +310,7 @@ class PackCog(commands.Cog, name="Packs"):
     async def promo(self, interaction: discord.Interaction, code: str):
         from core.models import PromoCode, PromoCodeRedemption
 
-        promo = await PromoCode.objects.select_related("reward_card").filter(code=code).afirst()
+        promo = await PromoCode.objects.select_related("reward_card", "reward_pack").filter(code=code).afirst()
         if not promo:
             await interaction.response.send_message(
                 "Invalid promo code!", ephemeral=True
@@ -376,6 +376,104 @@ class PackCog(commands.Cog, name="Packs"):
             embed.set_image(url=f"attachment://promo_{card_template.name}.png")
             embed.set_footer(text=f"OVR: {card_template.ovr} | Rarity: {card_template.rarity}")
             await interaction.followup.send(file=file, embed=embed)
+
+        elif promo.reward_type == "PACK_CUSTOM" or (promo.reward_type.startswith("PACK_") and promo.reward_pack_id):
+            await interaction.response.defer()
+            from core.models import Pack, UserPack
+            from core.utils import pick_random_card
+
+            amount = max(1, getattr(promo, "reward_pack_amount", 1) or 1)
+
+            if promo.reward_pack:
+                # Grant existing/custom Pack directly into the user's pack wallet
+                @sync_to_async
+                def grant_wallet_pack():
+                    up, _ = UserPack.objects.get_or_create(user=user, pack=promo.reward_pack)
+                    up.stash_count += amount
+                    up.save()
+                    PromoCodeRedemption.objects.create(user=user, promo_code=promo)
+                    promo.uses += 1
+                    promo.save()
+                    return up.stash_count
+
+                new_stash = await grant_wallet_pack()
+                embed = discord.Embed(
+                    title="🎁 Promo Code Redeemed!",
+                    description=(
+                        f"You received **{amount}x {promo.reward_pack.name}** in your Pack Wallet!\n"
+                        f"You now have **{new_stash}x** stashed.\n\n"
+                        f"Use `/pack_wallet` to open your pack(s) anytime!"
+                    ),
+                    color=discord.Color.green(),
+                )
+                await interaction.followup.send(embed=embed)
+                return
+
+            # Inline customised pack (no existing Pack selected)
+            category = getattr(promo, "custom_pack_rate_category", None) or "PACK"
+            type_filter = (
+                promo.custom_pack_card_type
+                if getattr(promo, "custom_pack_card_type", "ANY") != "ANY"
+                else None
+            )
+            event_filter = getattr(promo, "custom_pack_event", None) or None
+            min_ovr = getattr(promo, "custom_pack_min_ovr", None)
+            max_ovr = getattr(promo, "custom_pack_max_ovr", None)
+
+            pulled_cards = []
+            for _ in range(amount):
+                card = await sync_to_async(pick_random_card)(
+                    category,
+                    card_type_filter=type_filter,
+                    event_name_filter=event_filter,
+                    min_ovr_filter=min_ovr,
+                    max_ovr_filter=max_ovr,
+                )
+                if card:
+                    pulled_cards.append(card)
+
+            if not pulled_cards:
+                await interaction.followup.send(
+                    "No cards available matching this custom promo pack!", ephemeral=True
+                )
+                return
+
+            @sync_to_async
+            def grant_custom_cards():
+                for c in pulled_cards:
+                    UserCard.objects.create(owner=user, template=c)
+                user.cards_collected += len(pulled_cards)
+                user.save(update_fields=["cards_collected"])
+                PromoCodeRedemption.objects.create(user=user, promo_code=promo)
+                promo.uses += 1
+                promo.save()
+
+            await grant_custom_cards()
+
+            if len(pulled_cards) == 1:
+                card = pulled_cards[0]
+                import asyncio
+                image_buffer = await asyncio.to_thread(generate_card_image, card)
+                file = discord.File(fp=image_buffer, filename=f"promo_{card.name}.png")
+                embed = discord.Embed(
+                    title="🎁 Promo Code Redeemed: Custom Pack!",
+                    description=f"You got **{card.display_name}**!",
+                    color=discord.Color.green(),
+                )
+                embed.set_image(url=f"attachment://promo_{card.name}.png")
+                embed.set_footer(text=f"OVR: {card.ovr} | Rarity: {card.rarity}")
+                await interaction.followup.send(file=file, embed=embed)
+            else:
+                lines = [
+                    f"• **{c.display_name}** ({c.ovr} OVR • {c.rarity})"
+                    for c in pulled_cards
+                ]
+                embed = discord.Embed(
+                    title=f"🎁 Promo Code Redeemed: Custom Pack ({len(pulled_cards)}x)!",
+                    description="\n".join(lines),
+                    color=discord.Color.green(),
+                )
+                await interaction.followup.send(embed=embed)
 
         elif promo.reward_type.startswith("PACK_"):
             await interaction.response.defer()

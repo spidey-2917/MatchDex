@@ -74,6 +74,14 @@ class TeamData:
     gk_rating: float = 0.0
     tactic: str = "balanced"
     logo_bonus: int = 0
+    logo: Optional[Any] = None
+    att_boost_mult: float = 1.0
+    def_boost_mult: float = 1.0
+    gk_boost_mult: float = 1.0
+    logo_flat_att: float = 0.0
+    logo_flat_mid: float = 0.0
+    logo_flat_def: float = 0.0
+    logo_flat_gk: float = 0.0
     manager_boost_type: Optional[str] = None
     manager: Optional[Any] = None
     manager_clearance_bonus: float = 0.0
@@ -260,16 +268,17 @@ def normalize_formation_str(f: str) -> str:
 
 def calculate_manager_boosts(manager, formation: str, tactic: str):
     """
-    Computes dynamic manager boosts based on formation, tactic matching, and manager rarity.
-    Returns: (att_multiplier, def_multiplier, clearance_bonus, primary_boost_type)
+    Computes dynamic manager boosts based on formation, tactic matching, and manager rarity/category.
+    Returns: (att_multiplier, mid_multiplier, def_multiplier, clearance_bonus, primary_boost_type)
     """
     att_mult = 1.0
+    mid_mult = 1.0
     def_mult = 1.0
     clearance_bonus = 0.0
     primary_type = None
 
     if not manager:
-        return att_mult, def_mult, clearance_bonus, primary_type
+        return att_mult, mid_mult, def_mult, clearance_bonus, primary_type
 
     # Manager rarity scale multiplier (GOAT / Legends give significantly bigger boosts!)
     rarity = getattr(manager, "rarity", "Regular") or "Regular"
@@ -280,9 +289,24 @@ def calculate_manager_boosts(manager, formation: str, tactic: str):
         "Regular": 0.8,
     }
     rarity_mult = rarity_multipliers.get(rarity, 1.0)
+    if getattr(manager, "category", "DEFAULT") == "PREMIUM":
+        rarity_mult += 0.25
 
     norm_pref = normalize_formation_str(getattr(manager, "preferred_formation", "all"))
     norm_form = normalize_formation_str(formation)
+
+    def _apply_rate(b_type: str, rate: float):
+        nonlocal att_mult, mid_mult, def_mult, clearance_bonus
+        if b_type == "ATTACKING":
+            att_mult *= (1.0 + rate)
+        elif b_type == "DEFENCE":
+            def_mult *= (1.0 + rate)
+        elif b_type == "BALANCED":
+            att_mult *= (1.0 + rate)
+            mid_mult *= (1.0 + rate)
+            def_mult *= (1.0 + rate)
+        elif b_type == "COUNTER_ATTACKING":
+            clearance_bonus += rate
 
     # 1. Formation Synergy
     if norm_pref in ("all", norm_form):
@@ -291,20 +315,12 @@ def calculate_manager_boosts(manager, formation: str, tactic: str):
         pct = base_pct * rarity_mult
         rate = pct / 100.0
         primary_type = b_type
-
-        if b_type == "ATTACKING":
-            att_mult *= (1.0 + rate)
-        elif b_type == "DEFENCE":
-            def_mult *= (1.0 + rate)
-        elif b_type == "BALANCED":
-            att_mult *= (1.0 + rate)
-            def_mult *= (1.0 + rate)
-        elif b_type == "COUNTER_ATTACKING":
-            clearance_bonus += rate
+        if b_type and b_type != "NONE" and pct > 0:
+            _apply_rate(b_type, rate)
 
     # 2. Tactic Synergy
     pref_tactic = getattr(manager, "preferred_tactic", "ALL") or "ALL"
-    if pref_tactic == "ALL" or pref_tactic.lower() == (tactic or "").lower():
+    if pref_tactic.upper() == "ALL" or pref_tactic.lower() == (tactic or "").lower():
         t_type = getattr(manager, "tactic_boost_type", "NONE")
         t_base_pct = getattr(manager, "tactic_boost_pct", 0) or 0
         t_pct = t_base_pct * rarity_mult
@@ -312,18 +328,73 @@ def calculate_manager_boosts(manager, formation: str, tactic: str):
             t_rate = t_pct / 100.0
             if not primary_type or primary_type == "NONE":
                 primary_type = t_type
+            _apply_rate(t_type, t_rate)
 
-            if t_type == "ATTACKING":
-                att_mult *= (1.0 + t_rate)
-            elif t_type == "DEFENCE":
-                def_mult *= (1.0 + t_rate)
-            elif t_type == "BALANCED":
-                att_mult *= (1.0 + t_rate)
-                def_mult *= (1.0 + t_rate)
-            elif t_type == "COUNTER_ATTACKING":
-                clearance_bonus += t_rate
+    return att_mult, mid_mult, def_mult, clearance_bonus, primary_type
 
-    return att_mult, def_mult, clearance_bonus, primary_type
+
+def calculate_logo_boosts(logo, tactic: str, fallback_bonus: int = 0):
+    """
+    Computes dynamic logo/crest boosts based on boost_type, boost_val, preferred_tactic,
+    rarity, and PREMIUM category.
+    Returns: (att_mult, mid_mult, def_mult, gk_mult, flat_att, flat_mid, flat_def, flat_gk, clearance_bonus)
+    """
+    att_mult = 1.0
+    mid_mult = 1.0
+    def_mult = 1.0
+    gk_mult = 1.0
+    flat_att = float(fallback_bonus or 0)
+    flat_mid = float(fallback_bonus or 0)
+    flat_def = float(fallback_bonus or 0)
+    flat_gk = float(fallback_bonus or 0)
+    clearance_bonus = 0.0
+
+    if not logo:
+        return att_mult, mid_mult, def_mult, gk_mult, flat_att, flat_mid, flat_def, flat_gk, clearance_bonus
+
+    rarity = getattr(logo, "rarity", "Regular") or "Regular"
+    rarity_bonus = {
+        "Regular": 0.0,
+        "Rare": 1.0,
+        "Legends": 2.0,
+        "GOAT": 3.0,
+    }.get(rarity, 0.0)
+    prem_bonus = 3.0 if getattr(logo, "category", "DEFAULT") == "PREMIUM" else 0.0
+    passive_flat = rarity_bonus + prem_bonus
+
+    flat_att = passive_flat
+    flat_mid = passive_flat
+    flat_def = passive_flat
+    flat_gk = passive_flat
+
+    pref_tactic = getattr(logo, "preferred_tactic", "ALL") or "ALL"
+    tactic_matches = (pref_tactic.upper() == "ALL") or (pref_tactic.lower() == (tactic or "").lower())
+
+    if tactic_matches:
+        b_type = getattr(logo, "boost_type", "FLAT") or "FLAT"
+        b_val = float(getattr(logo, "boost_val", 0) or 0)
+        if b_val > 0:
+            if b_type == "FLAT":
+                flat_att += b_val
+                flat_mid += b_val
+                flat_def += b_val
+                flat_gk += b_val
+            elif b_type == "ATTACK":
+                att_mult *= (1.0 + b_val / 100.0)
+            elif b_type == "DEFENCE":
+                def_mult *= (1.0 + b_val / 100.0)
+                gk_mult *= (1.0 + b_val / 100.0)
+            elif b_type == "BALANCED":
+                att_mult *= (1.0 + b_val / 100.0)
+                mid_mult *= (1.0 + b_val / 100.0)
+                def_mult *= (1.0 + b_val / 100.0)
+                gk_mult *= (1.0 + b_val / 100.0)
+            elif b_type == "COUNTER":
+                clearance_bonus += (b_val / 100.0)
+                att_mult *= (1.0 + (b_val * 0.5) / 100.0)
+                def_mult *= (1.0 + (b_val * 0.5) / 100.0)
+
+    return att_mult, mid_mult, def_mult, gk_mult, flat_att, flat_mid, flat_def, flat_gk, clearance_bonus
 
 
 def build_team_data(
@@ -333,6 +404,7 @@ def build_team_data(
     logo_bonus: int = 0,
     manager=None,
     formation: str = "433",
+    logo=None,
 ) -> TeamData:
     """
     Converts a list of UserCard ORM objects into a TeamData snapshot.
@@ -418,14 +490,25 @@ def build_team_data(
 
     att_mod, mid_mod, def_mod, _ = TACTIC_MODS.get(tactic, (1.0, 1.0, 1.0, 0.28))
 
-    att_boost_m, def_boost_m, clearance_bonus, mgr_boost_type = calculate_manager_boosts(manager, formation, tactic)
-    att_mod *= att_boost_m
-    def_mod *= def_boost_m
+    att_boost_m, mid_boost_m, def_boost_m, clearance_bonus, mgr_boost_type = calculate_manager_boosts(manager, formation, tactic)
+    l_att_m, l_mid_m, l_def_m, l_gk_m, l_flat_att, l_flat_mid, l_flat_def, l_flat_gk, l_clear = calculate_logo_boosts(
+        logo, tactic, fallback_bonus=logo_bonus
+    )
 
-    raw_att = _avg([p.attack for p in attackers]) * att_mod + logo_bonus + captain_bonus if attackers else 50.0
-    raw_mid = _avg([(p.attack + p.defence) / 2 for p in midfielders]) * mid_mod + logo_bonus + captain_bonus if midfielders else 50.0
-    raw_def = _avg([p.defence for p in defenders]) * def_mod + logo_bonus + captain_bonus if defenders else 50.0
-    raw_gk = (gk.defence + logo_bonus) if gk else 50.0
+    total_att_mult = att_boost_m * l_att_m
+    total_mid_mult = mid_boost_m * l_mid_m
+    total_def_mult = def_boost_m * l_def_m
+    total_gk_mult = def_boost_m * l_gk_m
+    total_clearance = clearance_bonus + l_clear
+
+    att_mod *= total_att_mult
+    mid_mod *= total_mid_mult
+    def_mod *= total_def_mult
+
+    raw_att = _avg([p.attack for p in attackers]) * att_mod + l_flat_att + captain_bonus if attackers else 50.0
+    raw_mid = _avg([(p.attack + p.defence) / 2 for p in midfielders]) * mid_mod + l_flat_mid + captain_bonus if midfielders else 50.0
+    raw_def = _avg([p.defence for p in defenders]) * def_mod + l_flat_def + captain_bonus if defenders else 50.0
+    raw_gk = (gk.defence * total_gk_mult + l_flat_gk) if gk else 50.0
 
     # Apply RFM27 formation density multipliers
     adj_def, adj_mid, adj_att = alter_average_based_on_players_per_line(
@@ -446,9 +529,17 @@ def build_team_data(
         gk_rating=raw_gk,
         tactic=tactic,
         logo_bonus=logo_bonus,
+        logo=logo,
+        att_boost_mult=total_att_mult,
+        def_boost_mult=total_def_mult,
+        gk_boost_mult=total_gk_mult,
+        logo_flat_att=l_flat_att,
+        logo_flat_mid=l_flat_mid,
+        logo_flat_def=l_flat_def,
+        logo_flat_gk=l_flat_gk,
         manager_boost_type=mgr_boost_type,
         manager=manager,
-        manager_clearance_bonus=clearance_bonus,
+        manager_clearance_bonus=total_clearance,
         formation=formation,
         captain=captain,
     )
@@ -530,16 +621,34 @@ def _recalculate_ratings(team: TeamData) -> None:
     active_att = [p for p in team.attackers if not p.is_sent_off]
 
     att_mod, mid_mod, def_mod, _ = TACTIC_MODS.get(team.tactic, (1.0, 1.0, 1.0, 0.28))
-    att_boost_m, def_boost_m, clearance_bonus, _ = calculate_manager_boosts(team.manager, team.formation, team.tactic)
-    att_mod *= att_boost_m
-    def_mod *= def_boost_m
-    team.manager_clearance_bonus = clearance_bonus
+    att_boost_m, mid_boost_m, def_boost_m, clearance_bonus, _ = calculate_manager_boosts(team.manager, team.formation, team.tactic)
+    l_att_m, l_mid_m, l_def_m, l_gk_m, l_flat_att, l_flat_mid, l_flat_def, l_flat_gk, l_clear = calculate_logo_boosts(
+        team.logo, team.tactic, fallback_bonus=team.logo_bonus
+    )
+
+    total_att_mult = att_boost_m * l_att_m
+    total_mid_mult = mid_boost_m * l_mid_m
+    total_def_mult = def_boost_m * l_def_m
+    total_gk_mult = def_boost_m * l_gk_m
+
+    att_mod *= total_att_mult
+    mid_mod *= total_mid_mult
+    def_mod *= total_def_mult
+
+    team.att_boost_mult = total_att_mult
+    team.def_boost_mult = total_def_mult
+    team.gk_boost_mult = total_gk_mult
+    team.logo_flat_att = l_flat_att
+    team.logo_flat_mid = l_flat_mid
+    team.logo_flat_def = l_flat_def
+    team.logo_flat_gk = l_flat_gk
+    team.manager_clearance_bonus = clearance_bonus + l_clear
 
     captain_bonus = (team.captain.ovr / 200.0) if team.captain and not team.captain.is_sent_off else 0.0
 
-    raw_def = (_avg([p.defence for p in active_def]) * def_mod + team.logo_bonus + captain_bonus) if active_def else 30.0
-    raw_mid = (_avg([(p.attack + p.defence) / 2 for p in active_mid]) * mid_mod + team.logo_bonus + captain_bonus) if active_mid else 30.0
-    raw_att = (_avg([p.attack for p in active_att]) * att_mod + team.logo_bonus + captain_bonus) if active_att else 30.0
+    raw_def = (_avg([p.defence for p in active_def]) * def_mod + l_flat_def + captain_bonus) if active_def else 30.0
+    raw_mid = (_avg([(p.attack + p.defence) / 2 for p in active_mid]) * mid_mod + l_flat_mid + captain_bonus) if active_mid else 30.0
+    raw_att = (_avg([p.attack for p in active_att]) * att_mod + l_flat_att + captain_bonus) if active_att else 30.0
 
     adj_d, adj_m, adj_a = alter_average_based_on_players_per_line(
         len(active_def), len(active_mid), len(active_att),
@@ -548,6 +657,8 @@ def _recalculate_ratings(team: TeamData) -> None:
     team.def_rating = adj_d
     team.mid_rating = adj_m
     team.att_rating = adj_a
+    if team.gk:
+        team.gk_rating = team.gk.defence * total_gk_mult + l_flat_gk
 
 
 def change_team_tactic(team: TeamData, new_tactic: str) -> bool:
@@ -668,9 +779,9 @@ class MatchSimulationSession:
         self.current_step = 0
         self.current_minute = 0
 
-        # RFM27 Superiority & Advantage Boosts
+        # RFM27 Superiority & Advantage Boosts (neutral 1.0 for fair PvP challenges)
         self.boost_factor = 1.05
-        self.home_boost = 1.04
+        self.home_boost = 1.0
 
         # State machine
         self.phase_state = "MIDDLE"
@@ -941,7 +1052,7 @@ class MatchSimulationSession:
 
             # Penalty chance (RFM27 canConcedePenalty & PENALTY_PROBABILITY)
             can_penalty = (10 <= minute <= 85)
-            is_penalty = can_penalty and (random.random() < 0.06)
+            is_penalty = can_penalty and (random.random() < 0.035)
 
             if is_penalty:
                 shooter = _pick_shooter(attacking_team)
@@ -1014,8 +1125,12 @@ class MatchSimulationSession:
                 else:
                     self.away_total_shots += 1
 
-                shooter_factor = float(shooter.attack) * (self.home_boost if atk_side == "home" else 1.0)
-                gk_factor = float(gk.defence) * (self.home_boost if atk_side == "away" else 1.0)
+                shooter_factor = (
+                    float(shooter.attack) * attacking_team.att_boost_mult + attacking_team.logo_flat_att
+                ) * (self.home_boost if atk_side == "home" else 1.0)
+                gk_factor = (
+                    float(gk.defence) * defending_team.gk_boost_mult + defending_team.logo_flat_gk
+                ) * (self.home_boost if atk_side == "away" else 1.0)
 
                 # Premium lethal composure / elite shot stopping
                 if getattr(shooter, "is_premium", False):
@@ -1023,10 +1138,20 @@ class MatchSimulationSession:
                 if getattr(gk, "is_premium", False):
                     gk_factor *= 1.20
 
-                # Steep goal conversion probability (goalkeeper has baseline positioning advantage +4.0)
-                goal_prob = calculate_duel_win_probability(shooter_factor, gk_factor + 4.0, k=0.24)
-                # Bounded so low OVR against high OVR is practically negligible (2%), while high OVR finishes clinically
-                goal_prob = max(0.02, min(0.88, goal_prob))
+                # Realistic football conversion probability:
+                # Strong OVR/Premium advantage still dominates who wins, while keeping scores realistic (0-0 to 5-0, never 14-0)
+                raw_prob = calculate_duel_win_probability(shooter_factor, gk_factor - 2.0, k=0.15)
+                goal_prob = 0.02 + 0.27 * raw_prob
+                goal_prob = max(0.02, min(0.28, goal_prob))
+
+                # Game-state realism: teams already comfortably ahead manage the game rather than running up 12-0 scores
+                lead = (self.home_score - self.away_score) if atk_side == "home" else (self.away_score - self.home_score)
+                if lead >= 5:
+                    goal_prob *= 0.25
+                elif lead >= 4:
+                    goal_prob *= 0.45
+                elif lead >= 3:
+                    goal_prob *= 0.70
                 shot_roll = random.uniform(0.0, 1.0)
 
                 if shot_roll < goal_prob:

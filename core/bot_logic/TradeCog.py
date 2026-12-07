@@ -42,6 +42,13 @@ class AcceptTradeView(discord.ui.View):
             view=self,
         )
 
+        # Prevent starting a duplicate trade if either user joined another trade while invite was open
+        for tid, t in ACTIVE_TRADES.items():
+            if self.initiator.id in (t["initiator"].id, t["receiver"].id) or self.receiver.id in (t["initiator"].id, t["receiver"].id):
+                return await interaction.followup.send(
+                    "❌ One of the players is already in another active trade.", ephemeral=True
+                )
+
         await self.cog.init_trade(interaction.channel, self.initiator, self.receiver)
 
 
@@ -72,70 +79,71 @@ class TradeActionView(discord.ui.View):
         if self._processing:
             return await interaction.response.send_message("Already processing…", ephemeral=True)
         self._processing = True
-        await interaction.response.defer(ephemeral=True)
-        t = ACTIVE_TRADES.get(self.trade_id)
-        if not t:
-            return await interaction.followup.send("Trade not found or expired.", ephemeral=True)
+        try:
+            await interaction.response.defer(ephemeral=True)
+            t = ACTIVE_TRADES.get(self.trade_id)
+            if not t:
+                return await interaction.followup.send("Trade not found or expired.", ephemeral=True)
 
-        if interaction.user.id not in (t["initiator"].id, t["receiver"].id):
-            return await interaction.followup.send("You are not part of this trade.", ephemeral=True)
+            if interaction.user.id not in (t["initiator"].id, t["receiver"].id):
+                return await interaction.followup.send("You are not part of this trade.", ephemeral=True)
 
-        is_initiator = interaction.user.id == t["initiator"].id
-        if (is_initiator and t.get("initiator_locked")) or (not is_initiator and t.get("receiver_locked")):
+            is_initiator = interaction.user.id == t["initiator"].id
+            if (is_initiator and t.get("initiator_locked")) or (not is_initiator and t.get("receiver_locked")):
+                return await interaction.followup.send("You have already locked your offer.", ephemeral=True)
+
+            if is_initiator:
+                t["initiator_locked"] = True
+            else:
+                t["receiver_locked"] = True
+
+            await self.cog.save_trade_state(self.trade_id)
+
+            view = TradeActionView(self.trade_id, self.cog)
+            await t["message"].edit(embed=self.cog.build_trade_embed(self.trade_id), view=view)
+            await interaction.followup.send("You have locked in your offer.", ephemeral=True)
+        finally:
             self._processing = False
-            return await interaction.followup.send("You have already locked your offer.", ephemeral=True)
-
-        if is_initiator:
-            t["initiator_locked"] = True
-        else:
-            t["receiver_locked"] = True
-
-        await self.cog.save_trade_state(self.trade_id)
-        
-        view = TradeActionView(self.trade_id, self.cog)
-        await t["message"].edit(embed=self.cog.build_trade_embed(self.trade_id), view=view)
-        await interaction.followup.send("You have locked in your offer.", ephemeral=True)
-        self._processing = False
 
     @discord.ui.button(label="Confirm Trade (0/2)", style=discord.ButtonStyle.success, emoji="✅")
     async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if self._processing:
             return await interaction.response.send_message("Already processing…", ephemeral=True)
         self._processing = True
-        await interaction.response.defer(ephemeral=True)
-        t = ACTIVE_TRADES.get(self.trade_id)
-        if not t:
-            return await interaction.followup.send("Trade not found or expired.", ephemeral=True)
+        try:
+            await interaction.response.defer(ephemeral=True)
+            t = ACTIVE_TRADES.get(self.trade_id)
+            if not t:
+                return await interaction.followup.send("Trade not found or expired.", ephemeral=True)
 
-        if interaction.user.id not in (t["initiator"].id, t["receiver"].id):
-            return await interaction.followup.send("You are not part of this trade.", ephemeral=True)
+            if interaction.user.id not in (t["initiator"].id, t["receiver"].id):
+                return await interaction.followup.send("You are not part of this trade.", ephemeral=True)
 
-        is_initiator = interaction.user.id == t["initiator"].id
-        if (is_initiator and t.get("initiator_final")) or (not is_initiator and t.get("receiver_final")):
+            is_initiator = interaction.user.id == t["initiator"].id
+            if (is_initiator and t.get("initiator_final")) or (not is_initiator and t.get("receiver_final")):
+                return await interaction.followup.send("You have already confirmed the trade.", ephemeral=True)
+
+            if is_initiator:
+                t["initiator_final"] = True
+            else:
+                t["receiver_final"] = True
+
+            confirms = sum([t.get("initiator_final", False), t.get("receiver_final", False)])
+
+            await self.cog.save_trade_state(self.trade_id)
+
+            if confirms == 2:
+                for child in self.children:
+                    if hasattr(child, "disabled"):
+                        child.disabled = True
+                await t["message"].edit(view=self)
+                await self.cog.execute_trade(self.trade_id)
+            else:
+                view = TradeActionView(self.trade_id, self.cog)
+                await t["message"].edit(embed=self.cog.build_trade_embed(self.trade_id), view=view)
+                await interaction.followup.send("You have confirmed the trade.", ephemeral=True)
+        finally:
             self._processing = False
-            return await interaction.followup.send("You have already confirmed the trade.", ephemeral=True)
-
-        if is_initiator:
-            t["initiator_final"] = True
-        else:
-            t["receiver_final"] = True
-
-        confirms = sum([t.get("initiator_final", False), t.get("receiver_final", False)])
-        
-        await self.cog.save_trade_state(self.trade_id)
-
-        if confirms == 2:
-            for child in self.children:
-                if hasattr(child, "disabled"):
-                    child.disabled = True
-            await t["message"].edit(view=self)
-            await self.cog.execute_trade(self.trade_id)
-        else:
-            view = TradeActionView(self.trade_id, self.cog)
-            await t["message"].edit(embed=self.cog.build_trade_embed(self.trade_id), view=view)
-            await interaction.followup.send("You have confirmed the trade.", ephemeral=True)
-            
-        self._processing = False
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, emoji="❌")
     async def cancel_btn(
@@ -146,28 +154,31 @@ class TradeActionView(discord.ui.View):
                 "Already processing…", ephemeral=True
             )
         self._processing = True
-        await interaction.response.defer()
-        t = ACTIVE_TRADES.get(self.trade_id)
-        if not t:
-            return await interaction.followup.send("Trade not found.", ephemeral=True)
+        try:
+            await interaction.response.defer()
+            t = ACTIVE_TRADES.get(self.trade_id)
+            if not t:
+                return await interaction.followup.send("Trade not found.", ephemeral=True)
 
-        if interaction.user.id not in (t["initiator"].id, t["receiver"].id):
-            return await interaction.followup.send(
-                "You are not part of this trade.", ephemeral=True
+            if interaction.user.id not in (t["initiator"].id, t["receiver"].id):
+                return await interaction.followup.send(
+                    "You are not part of this trade.", ephemeral=True
+                )
+
+            for child in self.children:
+                if isinstance(child, (discord.ui.Button, discord.ui.Select)):
+                    child.disabled = True
+            await t["message"].edit(
+                content=f"❌ Trade cancelled by {interaction.user.mention}.", view=self
             )
 
-        for child in self.children:
-            if isinstance(child, (discord.ui.Button, discord.ui.Select)):
-                child.disabled = True
-        await t["message"].edit(
-            content=f"❌ Trade cancelled by {interaction.user.mention}.", view=self
-        )
-
-        # Update DB
-        db_trade = await Trade.objects.aget(id=t["db_id"])
-        db_trade.status = "CANCELLED"
-        await db_trade.asave()
-        del ACTIVE_TRADES[self.trade_id]
+            # Update DB
+            db_trade = await Trade.objects.aget(id=t["db_id"])
+            db_trade.status = "CANCELLED"
+            await db_trade.asave()
+            del ACTIVE_TRADES[self.trade_id]
+        finally:
+            self._processing = False
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         bot = interaction.client
@@ -176,6 +187,11 @@ class TradeActionView(discord.ui.View):
                 return False
         t = ACTIVE_TRADES.get(self.trade_id)
         if t:
+            if interaction.user.id not in (t["initiator"].id, t["receiver"].id):
+                await interaction.response.send_message(
+                    "❌ You are not part of this trade.", ephemeral=True
+                )
+                return False
             t["last_activity"] = datetime.now(timezone.utc)
         return True
 

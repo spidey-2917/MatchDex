@@ -329,7 +329,17 @@ class ClaimLogoModal(discord.ui.Modal, title="Claim Club Crest"):
         actual_name = self.logo.name.strip().lower()
         actual_club = (self.logo.club or "").strip().lower()
 
-        is_match = (guessed == actual_name) or (actual_club and guessed == actual_club) or (actual_club and guessed in actual_club)
+        is_match = (
+            guessed == actual_name
+            or (actual_club and guessed == actual_club)
+            or (
+                len(guessed) >= 3
+                and (
+                    guessed in actual_name.split()
+                    or (actual_club and guessed in actual_club.split())
+                )
+            )
+        )
 
         if is_match:
             self.view_instance.caught = True

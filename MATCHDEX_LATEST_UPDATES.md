@@ -214,3 +214,17 @@ A 7-day cyclical objective system mirroring the daily objectives architecture:
 | **Weekly Objective Sync** | Simultaneous progress increment & Monday cycle | Verified working |
 | **Quick Sim Team Data** | `build_team_data()` snapshot test | Correctly loaded manager & tier stats |
 
+
+---
+
+## 13. 🚀 Discord Components V2 Architecture (Quick Sim)
+
+In addition to legacy embeds, MatchDex now natively supports **Discord Components V2** (`LayoutView`, `Container`, `Section`, `TextDisplay`, `Separator`, `ActionRow`):
+
+- **Modern Rounded Containers:** Replaces flat legacy embeds with stacked native Discord card containers featuring dynamic accent border colors.
+- **Structured Sections & Separators:** Radar pitch action, match statistics, and commentary are cleanly grouped with visible divider lines.
+- **Embedded Tactical Switchboard:** Tactical buttons (`Attack`, `Defend`, `Balanced`, `Counter`, `Possession`) sit directly inside the card container.
+- **How to Test in Discord:**
+  - **Solo Preview / Demo:** Run `/sim_demo_v2` to immediately preview a live simulated match rendered in Components V2.
+  - **Player vs Player:** Run `/match_sim opponent: @User use_v2: True`.
+  - **Classic Embeds (Default):** `/match_sim opponent: @User` continues to use standard embeds for full backward compatibility.

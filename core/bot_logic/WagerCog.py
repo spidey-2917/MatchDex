@@ -24,6 +24,7 @@ class WagerArena(discord.ui.View):
         self.message = None
         self.status = "Waiting for players to build their stakes..."
         self.completed = False
+        self._resolving = False
 
         self.remove_item(self.btn_confirm)
         self.remove_item(self.btn_decline)
@@ -171,6 +172,11 @@ class WagerArena(discord.ui.View):
                 "You are not part of this wager!", ephemeral=True
             )
             return
+        if self._resolving or self.completed:
+            await interaction.response.send_message(
+                "This wager is already resolving or completed!", ephemeral=True
+            )
+            return
 
         self.status = f"🚫 Wager cancelled by {interaction.user.display_name}."
         for child in self.children:
@@ -190,10 +196,21 @@ class WagerArena(discord.ui.View):
                 "You are not part of this wager!", ephemeral=True
             )
             return
+        if self._resolving or self.completed:
+            await interaction.response.send_message(
+                "This wager is already resolving!", ephemeral=True
+            )
+            return
+        if self.confirmed[key]:
+            await interaction.response.send_message(
+                "You have already confirmed!", ephemeral=True
+            )
+            return
 
         self.confirmed[key] = True
 
         if self.confirmed["A"] and self.confirmed["B"]:
+            self._resolving = True
             self.status = "⚽ Both players confirmed! Preparing for Penalty Shootout..."
             for child in self.children:
                 child.disabled = True
@@ -214,6 +231,11 @@ class WagerArena(discord.ui.View):
                 "You are not part of this wager!", ephemeral=True
             )
             return
+        if self._resolving or self.completed:
+            await interaction.response.send_message(
+                "This wager is already resolving or completed!", ephemeral=True
+            )
+            return
 
         self.status = f"🚫 Wager declined by {interaction.user.display_name}."
         for child in self.children:
@@ -224,6 +246,9 @@ class WagerArena(discord.ui.View):
         await self.update_message()
 
     async def resolve_wager(self):
+        if self.completed:
+            return
+        self._resolving = True
         # 10 second penalty shootout simulation
         await asyncio.sleep(2)
 

@@ -289,8 +289,29 @@ class LineupAdmin(admin.ModelAdmin):
 
 @admin.register(PromoCode)
 class PromoCodeAdmin(admin.ModelAdmin):
-    list_display: Sequence[str] = ("code", "reward_type", "uses", "max_uses", "expires_at")
-    autocomplete_fields: Sequence[str] = ["reward_card"]
+    list_display: Sequence[str] = (
+        "code", "reward_type", "reward_pack", "reward_pack_amount", "uses", "max_uses", "expires_at"
+    )
+    list_filter: Sequence[str] = ("reward_type",)
+    search_fields: Sequence[str] = ("code",)
+    autocomplete_fields: Sequence[str] = ["reward_card", "reward_pack"]
+    fieldsets = (
+        (None, {"fields": ("code", "reward_type", "uses", "max_uses", "expires_at")}),
+        ("Points / Specific Card", {"fields": ("reward_points", "reward_card")}),
+        ("Existing Pack Reward (Pack Wallet)", {"fields": ("reward_pack", "reward_pack_amount")}),
+        (
+            "Inline Customised Pack (Optional — used if Reward Type is Custom Pack & no Existing Pack selected)",
+            {
+                "fields": (
+                    "custom_pack_card_type",
+                    "custom_pack_event",
+                    "custom_pack_min_ovr",
+                    "custom_pack_max_ovr",
+                    "custom_pack_rate_category",
+                )
+            },
+        ),
+    )
 
 
 @admin.register(PromoCodeRedemption)

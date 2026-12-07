@@ -900,6 +900,101 @@ class AdminCog(commands.Cog, name="Admin"):
             ephemeral=False
         )
 
+    @admin_group.command(
+        name="promo_create",
+        description="Create a promo code rewarding an existing pack, custom pack, or points"
+    )
+    @app_commands.autocomplete(pack_code=pack_autocomplete)
+    @app_commands.choices(
+        card_type=[
+            app_commands.Choice(name="Any", value="ANY"),
+            app_commands.Choice(name="Base", value="BASE"),
+            app_commands.Choice(name="Icon", value="ICON"),
+            app_commands.Choice(name="Event", value="EVENT"),
+            app_commands.Choice(name="Premium", value="PREMIUM"),
+        ]
+    )
+    @app_commands.describe(
+        code="Promo code string (e.g. SUMMER25)",
+        max_uses="Maximum total redemptions (default 100)",
+        pack_code="Existing Pack to grant into users' Pack Wallet (optional)",
+        amount="Number of packs to grant / cards to roll (default 1)",
+        card_type="Custom pack: Card type filter (if no existing pack selected)",
+        event_name="Custom pack: Event name filter (optional)",
+        min_ovr="Custom pack: Minimum OVR (optional)",
+        max_ovr="Custom pack: Maximum OVR (optional)",
+        points="Points reward instead of a pack (optional)",
+    )
+    async def promo_create(
+        self,
+        interaction: discord.Interaction,
+        code: str,
+        max_uses: int = 100,
+        pack_code: str | None = None,
+        amount: int = 1,
+        card_type: str = "ANY",
+        event_name: str | None = None,
+        min_ovr: int | None = None,
+        max_ovr: int | None = None,
+        points: int | None = None,
+    ):
+        if not await self.check_admin(interaction):
+            return
+
+        from core.models import PromoCode, Pack
+        clean_code = code.strip()
+        if await PromoCode.objects.filter(code=clean_code).aexists():
+            return await interaction.response.send_message(
+                f"❌ Promo code `{clean_code}` already exists!", ephemeral=True
+            )
+
+        if points and points > 0 and not pack_code and card_type == "ANY" and not event_name and min_ovr is None and max_ovr is None:
+            await PromoCode.objects.acreate(
+                code=clean_code,
+                reward_type="POINTS",
+                reward_points=points,
+                max_uses=max(1, max_uses),
+            )
+            return await interaction.response.send_message(
+                f"✅ Created promo code `{clean_code}` → **{points} points** (max uses: {max_uses})."
+            )
+
+        pack_obj = None
+        if pack_code:
+            pack_obj = await Pack.objects.filter(code=pack_code).afirst()
+            if not pack_obj:
+                return await interaction.response.send_message(
+                    f"❌ Pack with code `{pack_code}` not found!", ephemeral=True
+                )
+
+        await PromoCode.objects.acreate(
+            code=clean_code,
+            reward_type="PACK_CUSTOM",
+            reward_pack=pack_obj,
+            reward_pack_amount=max(1, amount),
+            custom_pack_card_type=card_type,
+            custom_pack_event=event_name,
+            custom_pack_min_ovr=min_ovr,
+            custom_pack_max_ovr=max_ovr,
+            max_uses=max(1, max_uses),
+        )
+
+        if pack_obj:
+            desc = f"**{max(1, amount)}x {pack_obj.name}** (Pack Wallet)"
+        else:
+            filters = [f"Type: `{card_type}`"]
+            if event_name:
+                filters.append(f"Event: `{event_name}`")
+            if min_ovr is not None:
+                filters.append(f"Min OVR: `{min_ovr}`")
+            if max_ovr is not None:
+                filters.append(f"Max OVR: `{max_ovr}`")
+            desc = f"**{max(1, amount)}x Custom Pack** ({', '.join(filters)})"
+
+        await interaction.response.send_message(
+            f"✅ Created promo code `{clean_code}` → {desc} (max uses: {max_uses})."
+        )
+
     # ══════════════════════════════════════════════════════════
     #  /admin md
     # ══════════════════════════════════════════════════════════

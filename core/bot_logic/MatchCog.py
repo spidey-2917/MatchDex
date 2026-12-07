@@ -4,6 +4,7 @@ import discord
 from asgiref.sync import sync_to_async
 from discord import app_commands
 from discord.ext import commands
+from discord.ui import LayoutView, Container, TextDisplay, Separator, Button, ActionRow
 
 from core.models import DiscordUser, Lineup, UserCard, UserLogo
 from core.objectives import update_objective_progress
@@ -91,7 +92,9 @@ def get_logo_bonus(uid):
             "Legends": 2,
             "GOAT": 3,
         }.get(ul.logo.rarity, 0)
-        return (ul.logo.bonus or 1) + rarity_bonus
+        prem_bonus = 3 if getattr(ul.logo, "category", "DEFAULT") == "PREMIUM" else 0
+        base_val = ul.logo.boost_val if ul.logo.boost_val is not None else (ul.logo.bonus or 1)
+        return base_val + rarity_bonus + prem_bonus
     except UserLogo.DoesNotExist:
         return 0
 
@@ -102,6 +105,16 @@ def get_user_crest(uid):
         ul = UserLogo.objects.select_related("logo").get(owner__discord_id=uid)
         return ul.logo
     except UserLogo.DoesNotExist:
+        return None
+
+
+@sync_to_async
+def get_manager(uid):
+    try:
+        from core.models import UserManager
+        um = UserManager.objects.select_related("manager").get(owner__discord_id=uid)
+        return um.manager
+    except UserManager.DoesNotExist:
         return None
 
 
@@ -519,6 +532,166 @@ class MatchTacticsView(discord.ui.View):
             "Controls midfield play (+15% Midfield) to dominate possession and tempo."
         )
 
+class MatchTacticsLayoutView(LayoutView):
+    """
+    Discord Components V2 layout for MatchDex Quick Sim.
+    Builds native card containers, sections, text displays, separators,
+    and interactive tactical buttons without using legacy embeds.
+    """
+    def __init__(self, session: MatchSimulationSession, p1: discord.Member, p2: discord.Member):
+        super().__init__(timeout=360)
+        self.session = session
+        self.p1 = p1
+        self.p2 = p2
+        self.tactical_events: list[str] = []
+
+        # Tactical Buttons
+        self.btn_attack = Button(label="Attack", emoji="⚔️", style=discord.ButtonStyle.danger)
+        self.btn_attack.callback = self._btn_attack_cb
+
+        self.btn_defend = Button(label="Defend", emoji="🛡️", style=discord.ButtonStyle.primary)
+        self.btn_defend.callback = self._btn_defend_cb
+
+        self.btn_balanced = Button(label="Balanced", emoji="⚖️", style=discord.ButtonStyle.secondary)
+        self.btn_balanced.callback = self._btn_balanced_cb
+
+        self.btn_counter = Button(label="Counter", emoji="⚡", style=discord.ButtonStyle.success)
+        self.btn_counter.callback = self._btn_counter_cb
+
+        self.btn_possession = Button(label="Possession", emoji="🔄", style=discord.ButtonStyle.primary)
+        self.btn_possession.callback = self._btn_possession_cb
+
+        self.btn_row = ActionRow(
+            self.btn_attack, self.btn_defend, self.btn_balanced, self.btn_counter, self.btn_possession
+        )
+
+    async def _change_strategy(
+        self,
+        interaction: discord.Interaction,
+        tactic_key: str,
+        tactic_name: str,
+        emoji: str,
+        details: str,
+    ):
+        if interaction.user.id == self.p1.id:
+            team_side = "home"
+            team = self.session.home
+        elif interaction.user.id == self.p2.id:
+            team_side = "away"
+            team = self.session.away
+        else:
+            return await interaction.response.send_message(
+                "❌ Only the managers playing this match can adjust team tactics!",
+                ephemeral=True,
+            )
+
+        if self.session.is_finished:
+            return await interaction.response.send_message(
+                "🏁 The match is already over!",
+                ephemeral=True,
+            )
+
+        if team.tactic.lower() == tactic_key.lower():
+            return await interaction.response.send_message(
+                f"ℹ️ **{team.display_name}** is already using the **{emoji} {tactic_name}** strategy!",
+                ephemeral=True,
+            )
+
+        self.session.change_tactic(team_side, tactic_key)
+        minute = self.session.current_minute
+        announcement = (
+            f"`{minute}'` 📋 **TACTICAL CHANGE!** **{team.display_name}** switches to "
+            f"**{emoji} {tactic_name}**!"
+        )
+        self.tactical_events.append(announcement)
+
+        await interaction.response.send_message(
+            f"✅ **Tactical Strategy Updated!**\n"
+            f"**{team.display_name}** shifted to **{emoji} {tactic_name}**!\n"
+            f"*{details}*",
+            ephemeral=True,
+        )
+
+    async def _btn_attack_cb(self, it):
+        await self._change_strategy(it, "attacking", "Attack", "⚔️", "Boosts attacking line (+10% Attack, -10% Defence).")
+
+    async def _btn_defend_cb(self, it):
+        await self._change_strategy(it, "defensive", "Defend", "🛡️", "Strengthens defensive backline (+10% Defence, -15% Attack, +35% counter chance).")
+
+    async def _btn_balanced_cb(self, it):
+        await self._change_strategy(it, "balanced", "Balanced", "⚖️", "Neutral line distribution across all areas.")
+
+    async def _btn_counter_cb(self, it):
+        await self._change_strategy(it, "counter", "Counter", "⚡", "Solid defence (+8% Def) with maximum clearance counter-attack rate (45%).")
+
+    async def _btn_possession_cb(self, it):
+        await self._change_strategy(it, "possession", "Possession", "🔄", "Controls midfield play (+15% Midfield) to dominate possession and tempo.")
+
+    def update_layout(
+        self,
+        p1_name: str,
+        p2_name: str,
+        p1_trophies,
+        p2_trophies,
+        score_home: int,
+        score_away: int,
+        status_badge: str,
+        phase_title: str,
+        p1_crest: str,
+        p2_crest: str,
+        p1_mgr: str,
+        p2_mgr: str,
+        tactic_home: str,
+        tactic_away: str,
+        radar_line: str,
+        zone_desc: str,
+        mom_str: str,
+        stats_str: str,
+        goalscorers: list[str],
+        recent_feed: list[str],
+        result_text: str | None = None,
+        accent_color: discord.Color = discord.Color.gold(),
+        is_final: bool = False,
+    ):
+        self.clear_items()
+
+        if is_final:
+            for btn in [self.btn_attack, self.btn_defend, self.btn_balanced, self.btn_counter, self.btn_possession]:
+                btn.disabled = True
+
+        items = [
+            TextDisplay(f"# 🏟️ MatchDex Quick Sim — {status_badge}"),
+            Separator(visible=True),
+            TextDisplay(f"## {p1_name} ({p1_trophies} 🏆)  ` {score_home} - {score_away} `  ({p2_trophies} 🏆) {p2_name}"),
+            TextDisplay(
+                f"> **{phase_title}**\n"
+                f"🛡️ Crests: {p1_crest} ─ {p2_crest}\n"
+                f"👔 Managers: {p1_mgr} ─ {p2_mgr}\n"
+                f"📋 Strategies: **{p1_name}** [{tactic_home}] ─ [{tactic_away}] **{p2_name}**"
+            ),
+            Separator(visible=True),
+            TextDisplay(f"### 📍 Pitch Action Radar\n{radar_line}\n{zone_desc}"),
+            Separator(visible=True),
+            TextDisplay(f"### 📊 Momentum & Possession\n{mom_str}\n\n### 🎯 Match Stats\n{stats_str}"),
+        ]
+
+        if goalscorers:
+            items.append(Separator(visible=True))
+            items.append(TextDisplay("### ⚽ Goalscorers\n" + "\n".join(goalscorers[-6:])))
+
+        comm_content = "### 📜 Live Commentary Feed\n" + ("\n".join(recent_feed) if recent_feed else "`0'` Match starting...")
+        items.append(Separator(visible=True))
+        items.append(TextDisplay(comm_content))
+
+        if result_text:
+            items.append(Separator(visible=True))
+            items.append(TextDisplay(f"### 🏆 Final Result\n{result_text}"))
+
+        main_container = Container(*items, accent_color=accent_color)
+        self.add_item(main_container)
+        self.add_item(self.btn_row)
+
+
 
 # ════════════════════════════════════════════════════════════════
 #  THE COG
@@ -844,8 +1017,12 @@ class MatchCog(commands.Cog, name="Matches"):
         name="match_sim",
         description="Challenge another user to a Quick Sim match — simulates a full 90-minute game!"
     )
+    @app_commands.describe(
+        opponent="The manager you want to challenge",
+        use_v2="Test with Discord Components V2 (card containers, sections & separators)",
+    )
     async def match_sim(
-        self, interaction: discord.Interaction, opponent: discord.Member
+        self, interaction: discord.Interaction, opponent: discord.Member, use_v2: bool = False
     ):
         await interaction.response.defer()
 
@@ -912,10 +1089,11 @@ class MatchCog(commands.Cog, name="Matches"):
                 f"**{opponent.name}** doesn't have a full lineup.", ephemeral=True
             )
 
+        v2_note = " *(Discord Components V2 enabled)*" if use_v2 else ""
         await interaction.followup.send(
             f"⚡ {opponent.mention}, you have been challenged to a "
-            f"**Quick Sim** by {interaction.user.mention}!",
-            view=QuickSimAcceptView(interaction.user, opponent, self),
+            f"**Quick Sim** by {interaction.user.mention}!{v2_note}",
+            view=QuickSimAcceptView(interaction.user, opponent, self, use_v2=use_v2),
         )
 
     @app_commands.command(
@@ -940,9 +1118,237 @@ class MatchCog(commands.Cog, name="Matches"):
         await interaction.response.send_message(embed=embed)
 
 
+    @app_commands.command(
+        name="sim_demo_v2",
+        description="Demo test: Preview a simulated match rendered with Discord Components V2!"
+    )
+    async def sim_demo_v2(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+
+        # Build user team (or fallback demo team)
+        p1 = interaction.user
+        from core.models import CardTemplate, UserCard, Lineup
+        from core.bot_logic.quick_sim import PlayerSnapshot
+
+        try:
+            p1_cards, p1_tactic, p1_formation = await load_lineup_for_sim(p1.id)
+        except Exception:
+            # Fallback demo squad if user has no full lineup
+            p1_cards = [
+                PlayerSnapshot("Courtois", "GK", 20, 89, 89),
+                PlayerSnapshot("Van Dijk", "CB", 30, 89, 89),
+                PlayerSnapshot("Dias", "CB", 25, 88, 88),
+                PlayerSnapshot("Walker", "RB", 65, 84, 84),
+                PlayerSnapshot("Robertson", "LB", 70, 85, 85),
+                PlayerSnapshot("De Bruyne", "CM", 88, 65, 91),
+                PlayerSnapshot("Rodri", "CDM", 75, 89, 90),
+                PlayerSnapshot("Bellingham", "CAM", 87, 78, 90),
+                PlayerSnapshot("Salah", "RW", 90, 45, 89),
+                PlayerSnapshot("Haaland", "ST", 92, 40, 91),
+                PlayerSnapshot("Vinicius Jr", "LW", 90, 35, 90),
+            ]
+            p1_tactic = "balanced"
+            p1_formation = "433"
+
+        # CPU Rival Squad
+        cpu_cards = [
+            PlayerSnapshot("Alisson", "GK", 20, 89, 89),
+            PlayerSnapshot("Rudiger", "CB", 30, 87, 87),
+            PlayerSnapshot("Saliba", "CB", 28, 87, 87),
+            PlayerSnapshot("Hakimi", "RB", 72, 80, 84),
+            PlayerSnapshot("Davies", "LB", 75, 78, 84),
+            PlayerSnapshot("Modric", "CM", 84, 72, 87),
+            PlayerSnapshot("Kimmich", "CDM", 80, 84, 88),
+            PlayerSnapshot("Musiala", "CAM", 88, 60, 88),
+            PlayerSnapshot("Saka", "RW", 88, 62, 87),
+            PlayerSnapshot("Mbappe", "ST", 93, 36, 91),
+            PlayerSnapshot("Son", "LW", 89, 42, 87),
+        ]
+
+        b1 = await get_logo_bonus(p1.id)
+        p1_logo = await get_user_crest(p1.id)
+        p1_manager = await get_manager(p1.id)
+
+        home = build_team_data(
+            p1_cards, p1.display_name, tactic=p1_tactic, logo_bonus=b1,
+            manager=p1_manager, formation=p1_formation, logo=p1_logo
+        )
+        away = build_team_data(cpu_cards, "Rival Dream XI", tactic="counter", logo_bonus=3, manager=None, formation="433")
+
+        session = MatchSimulationSession(home, away)
+        view = MatchTacticsLayoutView(session, p1, p1)
+
+        radar_line, zone_desc = render_pitch_radar(2, "possession", p1.display_name, "Rival Dream XI")
+        initial_mom = render_momentum_bar(int(round(session.current_home_momentum)), p1.display_name, "Rival Dream XI")
+
+        p1_mgr_txt = f"**{p1_manager.name}**" if p1_manager else "*No Manager*"
+        p1_crest_txt = f"**{p1_logo.name}**" if p1_logo else "*No Crest*"
+
+        view.update_layout(
+            p1_name=p1.display_name, p2_name="Rival Dream XI",
+            p1_trophies=1000, p2_trophies=1000,
+            score_home=0, score_away=0,
+            status_badge="⏱️ 0' • 1st Half", phase_title="🟢 KICK OFF (V2 DEMO)!",
+            p1_crest=p1_crest_txt, p2_crest="Rival FC (+3)",
+            p1_mgr=p1_mgr_txt, p2_mgr="Carlo Ancelotti",
+            tactic_home=format_tactic_badge(home.tactic), tactic_away=format_tactic_badge(away.tactic),
+            radar_line=radar_line, zone_desc=zone_desc,
+            mom_str=initial_mom, stats_str="Shots (OT): **0 (0)** ─ **0 (0)**\nCards: **0 🟨** ─ **0 🟨**",
+            goalscorers=[], recent_feed=["`0'` 🟢 Demo match kickoff! Discord Components V2 rendering active."],
+            accent_color=discord.Color.gold(),
+            is_final=False,
+        )
+
+        msg = await interaction.followup.send(view=view, wait=True)
+
+        displayed_events = []
+        running_home = 0
+        running_away = 0
+        running_h_shots = 0
+        running_a_shots = 0
+        running_h_sot = 0
+        running_a_sot = 0
+        running_h_cards = []
+        running_a_cards = []
+        goalscorers = []
+        step_idx = 0
+
+        while not session.is_finished:
+            while view.tactical_events:
+                displayed_events.append(view.tactical_events.pop(0))
+
+            batch = session.step()
+            step_idx += 1
+            if not batch:
+                if session.is_finished:
+                    break
+                continue
+
+            last_event = batch[-1]
+            for event in batch:
+                if event.event_type == "goal":
+                    if event.team_side == "home":
+                        running_home += 1
+                    else:
+                        running_away += 1
+                    sc_txt = f"⚽ `{event.minute}'` {event.scorer_name}"
+                    if event.assist_name:
+                        sc_txt += f" *(Assist: {event.assist_name})*"
+                    goalscorers.append(sc_txt)
+
+                if getattr(event, "is_shot", False):
+                    if event.team_side == "home":
+                        running_h_shots += 1
+                        if getattr(event, "is_shot_on_target", False):
+                            running_h_sot += 1
+                    else:
+                        running_a_shots += 1
+                        if getattr(event, "is_shot_on_target", False):
+                            running_a_sot += 1
+
+                card_type = getattr(event, "card_type", None)
+                if card_type:
+                    if event.team_side == "home":
+                        running_h_cards.append(card_type)
+                    else:
+                        running_a_cards.append(card_type)
+
+                if event.event_type != "full_time":
+                    displayed_events.append(f"`{event.minute}'` {event.text}")
+
+            while view.tactical_events:
+                displayed_events.append(view.tactical_events.pop(0))
+
+            is_final = session.is_finished
+
+            if is_final:
+                status_badge = "🏁 FULL TIME"
+                embed_color = discord.Color.dark_grey()
+            elif last_event.event_type == "half_time":
+                status_badge = "⏱️ HALF TIME"
+                embed_color = discord.Color.purple()
+            elif last_event.minute <= 45:
+                status_badge = f"⏱️ {last_event.minute}' • 1st Half"
+                embed_color = discord.Color.gold()
+            else:
+                status_badge = f"⏱️ {last_event.minute}' • 2nd Half"
+                embed_color = discord.Color.gold()
+
+            phase_title = getattr(last_event, "phase_title", "") or "⚡ ACTION IN PROGRESS"
+
+            radar_line, zone_desc = render_pitch_radar(
+                getattr(last_event, "zone", 2),
+                last_event.event_type,
+                p1.display_name,
+                "Rival Dream XI",
+            )
+            mom_str = render_momentum_bar(
+                getattr(last_event, "home_momentum", int(round(session.current_home_momentum))),
+                p1.display_name,
+                "Rival Dream XI",
+            )
+
+            h_disc = f"{running_h_cards.count('yellow')} 🟨" + (f" {running_h_cards.count('red')} 🟥" if running_h_cards.count('red') else "")
+            a_disc = f"{running_a_cards.count('yellow')} 🟨" + (f" {running_a_cards.count('red')} 🟥" if running_a_cards.count('red') else "")
+            stats_str = f"Shots (OT): **{running_h_shots} ({running_h_sot})** ─ **{running_a_shots} ({running_a_sot})**\nCards: **{h_disc}** ─ **{a_disc}**"
+
+            view.update_layout(
+                p1_name=p1.display_name, p2_name="Rival Dream XI",
+                p1_trophies=1000, p2_trophies=1000,
+                score_home=running_home, score_away=running_away,
+                status_badge=status_badge, phase_title=phase_title,
+                p1_crest=p1_crest_txt, p2_crest="Rival FC (+3)",
+                p1_mgr=p1_mgr_txt, p2_mgr="Carlo Ancelotti",
+                tactic_home=format_tactic_badge(home.tactic), tactic_away=format_tactic_badge(away.tactic),
+                radar_line=radar_line, zone_desc=zone_desc,
+                mom_str=mom_str, stats_str=stats_str,
+                goalscorers=goalscorers, recent_feed=displayed_events[-4:],
+                accent_color=embed_color,
+                is_final=is_final,
+            )
+
+            try:
+                await msg.edit(view=view)
+            except discord.HTTPException:
+                pass
+
+            if not is_final:
+                is_ht = any(e.event_type == "half_time" for e in batch)
+                await asyncio.sleep(4 if is_ht else 2)
+
+        res = session.get_result()
+        s1, s2 = res.home_score, res.away_score
+        if s1 > s2:
+            res_txt = f"🏆 **{p1.display_name}** wins the Components V2 Demo Match!"
+        elif s2 > s1:
+            res_txt = f"🏆 **Rival Dream XI** wins the Components V2 Demo Match!"
+        else:
+            res_txt = "🤝 **Draw!** Both teams fought to a standstill."
+
+        view.update_layout(
+            p1_name=p1.display_name, p2_name="Rival Dream XI",
+            p1_trophies=1000, p2_trophies=1000,
+            score_home=s1, score_away=s2,
+            status_badge="🏁 FULL TIME", phase_title="FULL TIME",
+            p1_crest=p1_crest_txt, p2_crest="Rival FC (+3)",
+            p1_mgr=p1_mgr_txt, p2_mgr="Carlo Ancelotti",
+            tactic_home=format_tactic_badge(home.tactic), tactic_away=format_tactic_badge(away.tactic),
+            radar_line=radar_line, zone_desc=zone_desc,
+            mom_str=mom_str, stats_str=stats_str,
+            goalscorers=goalscorers, recent_feed=displayed_events[-4:],
+            result_text=res_txt,
+            accent_color=discord.Color.dark_grey(),
+            is_final=True,
+        )
+        try:
+            await msg.edit(view=view)
+        except discord.HTTPException:
+            pass
+
+
     # ── Quick Sim live-feed runner ───────────────────────────────
 
-    async def run_quicksim_live(self, interaction, p1, p2):
+    async def run_quicksim_live(self, interaction, p1, p2, use_v2: bool = False):
         """Run the simulation and live-update a Discord embed every ~3 seconds."""
         ch = interaction.channel
 
@@ -971,14 +1377,7 @@ class MatchCog(commands.Cog, name="Matches"):
             p1_logo = await get_user_crest(p1.id)
             p2_logo = await get_user_crest(p2.id)
             
-            from core.models import UserManager
-            @sync_to_async
-            def get_manager(uid):
-                try:
-                    um = UserManager.objects.select_related("manager").get(owner__discord_id=uid)
-                    return um.manager
-                except UserManager.DoesNotExist:
-                    return None
+
                     
             p1_manager = await get_manager(p1.id)
             p2_manager = await get_manager(p2.id)
@@ -1002,16 +1401,15 @@ class MatchCog(commands.Cog, name="Matches"):
 
             home = build_team_data(
                 p1_cards, p1.display_name, tactic=p1_tactic, logo_bonus=b1,
-                manager=p1_manager, formation=p1_formation
+                manager=p1_manager, formation=p1_formation, logo=p1_logo
             )
             away = build_team_data(
                 p2_cards, p2.display_name, tactic=p2_tactic, logo_bonus=b2,
-                manager=p2_manager, formation=p2_formation
+                manager=p2_manager, formation=p2_formation, logo=p2_logo
             )
 
             # Interactive live simulation session ported from RFM27
             session = MatchSimulationSession(home, away)
-            view = MatchTacticsView(session, p1, p2)
 
             # ── Live Feed (RFM Moving Graphic Interface) ──────
             radar_line, zone_desc = render_pitch_radar(
@@ -1023,39 +1421,58 @@ class MatchCog(commands.Cog, name="Matches"):
                 p2.display_name,
             )
 
-            embed = discord.Embed(
-                title="🏟️ MatchDex Quick Sim — Kick Off!",
-                description=(
-                    f"## {p1.display_name} ({p1_trophies} 🏆)  ` 0 - 0 `  ({p2_trophies} 🏆) {p2.display_name}\n"
-                    f"> **⏱️ 0' • 1st Half** • **🟢 KICK OFF!**\n\n"
-                    f"🛡️ Crests: {p1_crest_txt} ─ {p2_crest_txt}\n"
-                    f"👔 Managers: {p1_mgr_txt} ─ {p2_mgr_txt}\n"
-                    f"📋 Strategies: **{home.display_name}** [{format_tactic_badge(home.tactic)}] ─ [{format_tactic_badge(away.tactic)}] **{away.display_name}**"
-                ),
-                color=discord.Color.gold(),
-            )
-            embed.add_field(
-                name="📍 Pitch Action Radar",
-                value=f"{radar_line}\n{zone_desc}",
-                inline=False,
-            )
-            embed.add_field(
-                name="📊 Momentum & Possession",
-                value=initial_mom,
-                inline=True,
-            )
-            embed.add_field(
-                name="🎯 Match Stats",
-                value="Shots (OT): **0 (0)** ─ **0 (0)**\nCards: **0 🟨** ─ **0 🟨**",
-                inline=True,
-            )
-            embed.add_field(
-                name="📜 Live Commentary Feed",
-                value="`0'` 🟢 The referee blows the whistle! Match is underway!",
-                inline=False,
-            )
-            embed.set_footer(text="⚡ MatchDex Quick Sim • RFM27 Match Engine • Midgame Tactics Active")
-            msg = await ch.send(embed=embed, view=view)
+            if use_v2:
+                view = MatchTacticsLayoutView(session, p1, p2)
+                view.update_layout(
+                    p1_name=p1.display_name, p2_name=p2.display_name,
+                    p1_trophies=p1_trophies, p2_trophies=p2_trophies,
+                    score_home=0, score_away=0,
+                    status_badge="⏱️ 0' • 1st Half", phase_title="🟢 KICK OFF!",
+                    p1_crest=p1_crest_txt, p2_crest=p2_crest_txt,
+                    p1_mgr=p1_mgr_txt, p2_mgr=p2_mgr_txt,
+                    tactic_home=format_tactic_badge(home.tactic), tactic_away=format_tactic_badge(away.tactic),
+                    radar_line=radar_line, zone_desc=zone_desc,
+                    mom_str=initial_mom, stats_str="Shots (OT): **0 (0)** ─ **0 (0)**\nCards: **0 🟨** ─ **0 🟨**",
+                    goalscorers=[], recent_feed=["`0'` 🟢 The referee blows the whistle! Match is underway!"],
+                    accent_color=discord.Color.gold(),
+                    is_final=False,
+                )
+                msg = await ch.send(view=view)
+            else:
+                view = MatchTacticsView(session, p1, p2)
+                embed = discord.Embed(
+                    title="🏟️ MatchDex Quick Sim — Kick Off!",
+                    description=(
+                        f"## {p1.display_name} ({p1_trophies} 🏆)  ` 0 - 0 `  ({p2_trophies} 🏆) {p2.display_name}\n"
+                        f"> **⏱️ 0' • 1st Half** • **🟢 KICK OFF!**\n\n"
+                        f"🛡️ Crests: {p1_crest_txt} ─ {p2_crest_txt}\n"
+                        f"👔 Managers: {p1_mgr_txt} ─ {p2_mgr_txt}\n"
+                        f"📋 Strategies: **{home.display_name}** [{format_tactic_badge(home.tactic)}] ─ [{format_tactic_badge(away.tactic)}] **{away.display_name}**"
+                    ),
+                    color=discord.Color.gold(),
+                )
+                embed.add_field(
+                    name="📍 Pitch Action Radar",
+                    value=f"{radar_line}\n{zone_desc}",
+                    inline=False,
+                )
+                embed.add_field(
+                    name="📊 Momentum & Possession",
+                    value=initial_mom,
+                    inline=True,
+                )
+                embed.add_field(
+                    name="🎯 Match Stats",
+                    value="Shots (OT): **0 (0)** ─ **0 (0)**\nCards: **0 🟨** ─ **0 🟨**",
+                    inline=True,
+                )
+                embed.add_field(
+                    name="📜 Live Commentary Feed",
+                    value="`0'` 🟢 The referee blows the whistle! Match is underway!",
+                    inline=False,
+                )
+                embed.set_footer(text="⚡ MatchDex Quick Sim • RFM27 Match Engine • Midgame Tactics Active")
+                msg = await ch.send(embed=embed, view=view)
 
             displayed_events: list[str] = []
             running_home = 0
@@ -1252,10 +1669,30 @@ class MatchCog(commands.Cog, name="Matches"):
                         text=f"⚡ MatchDex Quick Sim • Midgame Tactics Active • Phase {step_idx}/{session.total_phases}"
                     )
 
-                try:
-                    await msg.edit(embed=embed, view=view)
-                except discord.HTTPException:
-                    pass
+                if use_v2:
+                    view.update_layout(
+                        p1_name=p1.display_name, p2_name=p2.display_name,
+                        p1_trophies=p1_trophies, p2_trophies=p2_trophies,
+                        score_home=running_home, score_away=running_away,
+                        status_badge=status_badge, phase_title=phase_title,
+                        p1_crest=p1_crest_txt, p2_crest=p2_crest_txt,
+                        p1_mgr=p1_mgr_txt, p2_mgr=p2_mgr_txt,
+                        tactic_home=format_tactic_badge(home.tactic), tactic_away=format_tactic_badge(away.tactic),
+                        radar_line=radar_line, zone_desc=zone_desc,
+                        mom_str=mom_str, stats_str=stats_str,
+                        goalscorers=goalscorers, recent_feed=recent_feed,
+                        accent_color=embed_color,
+                        is_final=is_final,
+                    )
+                    try:
+                        await msg.edit(view=view)
+                    except discord.HTTPException:
+                        pass
+                else:
+                    try:
+                        await msg.edit(embed=embed, view=view)
+                    except discord.HTTPException:
+                        pass
 
                 if not is_final:
                     is_ht = any(e.event_type == "half_time" for e in batch)
@@ -1359,13 +1796,34 @@ class MatchCog(commands.Cog, name="Matches"):
                     await award(p2.id, 1, False, True)
 
 
-            embed.add_field(name="Result", value=result_txt, inline=False)
-            for child in view.children:
-                child.disabled = True
-            try:
-                await msg.edit(embed=embed, view=view)
-            except discord.HTTPException:
-                pass
+            if use_v2:
+                view.update_layout(
+                    p1_name=p1.display_name, p2_name=p2.display_name,
+                    p1_trophies=p1_trophies, p2_trophies=p2_trophies,
+                    score_home=s1, score_away=s2,
+                    status_badge="🏁 FULL TIME", phase_title="FULL TIME",
+                    p1_crest=p1_crest_txt, p2_crest=p2_crest_txt,
+                    p1_mgr=p1_mgr_txt, p2_mgr=p2_mgr_txt,
+                    tactic_home=format_tactic_badge(home.tactic), tactic_away=format_tactic_badge(away.tactic),
+                    radar_line=radar_line, zone_desc=zone_desc,
+                    mom_str=mom_str, stats_str=stats_str,
+                    goalscorers=goalscorers, recent_feed=recent_feed,
+                    result_text=result_txt,
+                    accent_color=discord.Color.dark_grey(),
+                    is_final=True,
+                )
+                try:
+                    await msg.edit(view=view)
+                except discord.HTTPException:
+                    pass
+            else:
+                embed.add_field(name="Result", value=result_txt, inline=False)
+                for child in view.children:
+                    child.disabled = True
+                try:
+                    await msg.edit(embed=embed, view=view)
+                except discord.HTTPException:
+                    pass
 
         finally:
             ACTIVE_QUICKSIMS.pop(p1.id, None)
@@ -1378,9 +1836,10 @@ class MatchCog(commands.Cog, name="Matches"):
 
 
 class QuickSimAcceptView(discord.ui.View):
-    def __init__(self, p1: discord.Member, p2: discord.Member, cog: MatchCog):
+    def __init__(self, p1: discord.Member, p2: discord.Member, cog: MatchCog, use_v2: bool = False):
         super().__init__(timeout=60)
         self.p1, self.p2, self.cog = p1, p2, cog
+        self.use_v2 = use_v2
         self._processing = False
 
     @discord.ui.button(label="⚡ Accept Quick Sim", style=discord.ButtonStyle.success)
@@ -1399,7 +1858,7 @@ class QuickSimAcceptView(discord.ui.View):
             if isinstance(item, discord.ui.Button):
                 item.disabled = True
         await interaction.response.edit_message(view=self)
-        await self.cog.run_quicksim_live(interaction, self.p1, self.p2)
+        await self.cog.run_quicksim_live(interaction, self.p1, self.p2, use_v2=self.use_v2)
 
     @discord.ui.button(label="❌ Decline", style=discord.ButtonStyle.secondary)
     async def decline(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1439,6 +1898,8 @@ def load_lineup_for_sim(uid):
         if getattr(lineup, s)
     ]
     return cards, lineup.tactic, lineup.formation
+
+
 
 
 async def setup(bot):

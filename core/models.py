@@ -434,6 +434,7 @@ class PromoCode(TypedModel):
         ("PACK_WEEKLY", "Weekly Pack (Icon)"),
         ("PACK_EVENT", "Event Pack (Event)"),
         ("PACK_PREMIUM", "Premium Pack (Icon/Event)"),
+        ("PACK_CUSTOM", "Custom / Existing Pack"),
         ("CARD", "Specific Card"),
     ]
 
@@ -446,6 +447,45 @@ class PromoCode(TypedModel):
         null=True, 
         blank=True, 
         help_text="Select a specific card if reward type is Specific Card"
+    )
+    reward_pack = models.ForeignKey(
+        "Pack",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        help_text="Select any existing/custom Pack from the database (grants to user's pack wallet)"
+    )
+    reward_pack_amount = models.IntegerField(
+        default=1,
+        help_text="Number of packs to grant (or cards to roll for inline custom pack)"
+    )
+    custom_pack_card_type = models.CharField(
+        max_length=20,
+        choices=[("ANY", "Any")] + CardTemplate.CARD_TYPES,
+        default="ANY",
+        help_text="Inline custom pack card type (used if reward_type is Custom Pack and no existing Pack is selected)"
+    )
+    custom_pack_event = models.CharField(
+        max_length=100,
+        blank=True,
+        null=True,
+        help_text="Inline custom pack event name filter"
+    )
+    custom_pack_min_ovr = models.IntegerField(
+        blank=True,
+        null=True,
+        help_text="Inline custom pack minimum OVR"
+    )
+    custom_pack_max_ovr = models.IntegerField(
+        blank=True,
+        null=True,
+        help_text="Inline custom pack maximum OVR"
+    )
+    custom_pack_rate_category = models.CharField(
+        max_length=50,
+        blank=True,
+        null=True,
+        help_text="Optional RateConfig category (e.g. PACK, PACK_PREMIUM) for inline custom pack"
     )
     uses = models.IntegerField(default=0)
     max_uses = models.IntegerField(default=100)

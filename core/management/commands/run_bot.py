@@ -423,6 +423,13 @@ class MatchdexBot(commands.AutoShardedBot):
                 )
                 return
 
+            if isinstance(original, discord.NotFound) and getattr(original, "code", None) == 10062:
+                log.warning(
+                    "Interaction timed out (10062 Unknown interaction) for /%s",
+                    interaction.command.qualified_name,
+                )
+                return
+
             if isinstance(original, discord.InteractionResponded):
                 log.warning(
                     "Interaction already responded for /%s",
@@ -534,5 +541,14 @@ class Command(BaseCommand):
             handlers=[RichHandler(rich_tracebacks=True, markup=True)]
         )
 
-        bot = MatchdexBot()
-        bot.run(TOKEN, log_handler=None)
+        import time
+        while True:
+            try:
+                bot = MatchdexBot()
+                bot.run(TOKEN, log_handler=None)
+            except (KeyboardInterrupt, SystemExit):
+                log.info("Bot stopped by user or system.")
+                break
+            except Exception as e:
+                log.error(f"Bot disconnected with error: {e}. Reconnecting in 5 seconds...")
+                time.sleep(5)
