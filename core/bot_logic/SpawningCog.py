@@ -229,7 +229,7 @@ class SignManagerModal(discord.ui.Modal, title="Sign Manager"):
                 discord_id=interaction.user.id,
                 defaults={"username": interaction.user.name},
             )
-            owned, created = await UserOwnedManager.objects.aget_or_create(
+            owned = await UserOwnedManager.objects.acreate(
                 user=user, manager=self.manager
             )
             has_eq = await UserManager.objects.filter(owner=user).aexists()
@@ -348,7 +348,7 @@ class ClaimLogoModal(discord.ui.Modal, title="Claim Club Crest"):
                 discord_id=interaction.user.id,
                 defaults={"username": interaction.user.name},
             )
-            owned, created = await UserOwnedLogo.objects.aget_or_create(
+            owned = await UserOwnedLogo.objects.acreate(
                 user=user, logo=self.logo
             )
             has_eq = await UserLogo.objects.filter(owner=user).aexists()

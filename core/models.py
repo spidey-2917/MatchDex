@@ -260,9 +260,6 @@ class UserOwnedLogo(TypedModel):
     logo = models.ForeignKey(Logo, on_delete=models.CASCADE)
     acquired_at = models.DateTimeField(auto_now_add=True)
 
-    class Meta:
-        unique_together = ("user", "logo")
-
     def __str__(self):
         return f"{self.user.username}'s Logo: {self.logo.name}"
 
@@ -1010,9 +1007,6 @@ class UserOwnedManager(TypedModel):
     )
     manager = models.ForeignKey(Manager, on_delete=models.CASCADE)
     acquired_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        unique_together = ("user", "manager")
 
     def __str__(self):
         return f"{self.user.username}'s Manager: {self.manager.name}"

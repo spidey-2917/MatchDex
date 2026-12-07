@@ -504,7 +504,7 @@ class AdminCog(commands.Cog, name="Admin"):
         db_user, _ = await DiscordUser.objects.aget_or_create(
             discord_id=user.id, defaults={"username": user.name}
         )
-        owned, created = await UserOwnedManager.objects.aget_or_create(
+        owned = await UserOwnedManager.objects.acreate(
             user=db_user, manager=manager
         )
         has_eq = await UserManager.objects.filter(owner=db_user).aexists()
@@ -514,9 +514,8 @@ class AdminCog(commands.Cog, name="Admin"):
             eq_text = " (Auto-equipped as active manager!)"
 
         prem_str = " • ⭐ PREMIUM" if getattr(manager, "category", "DEFAULT") == "PREMIUM" else ""
-        action_word = "Added" if created else "Already owned"
         await interaction.response.send_message(
-            f"✅ {action_word}: Manager **{manager.name}** ({manager.rarity}{prem_str}) granted to {user.mention}!{eq_text}",
+            f"✅ Added: Manager **{manager.name}** ({manager.rarity}{prem_str}) granted to {user.mention}!{eq_text}",
             ephemeral=False
         )
 
@@ -545,7 +544,7 @@ class AdminCog(commands.Cog, name="Admin"):
         db_user, _ = await DiscordUser.objects.aget_or_create(
             discord_id=user.id, defaults={"username": user.name}
         )
-        owned, created = await UserOwnedLogo.objects.aget_or_create(
+        owned = await UserOwnedLogo.objects.acreate(
             user=db_user, logo=logo
         )
         has_eq = await UserLogo.objects.filter(owner=db_user).aexists()
@@ -555,9 +554,8 @@ class AdminCog(commands.Cog, name="Admin"):
             eq_text = " (Auto-equipped as active crest!)"
 
         prem_str = " • ⭐ PREMIUM" if getattr(logo, "category", "DEFAULT") == "PREMIUM" else ""
-        action_word = "Added" if created else "Already owned"
         await interaction.response.send_message(
-            f"✅ {action_word}: Logo **{logo.name}** ({logo.rarity}{prem_str}) granted to {user.mention}!{eq_text}",
+            f"✅ Added: Logo **{logo.name}** ({logo.rarity}{prem_str}) granted to {user.mention}!{eq_text}",
             ephemeral=False
         )
 
