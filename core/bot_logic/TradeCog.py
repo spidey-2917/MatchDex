@@ -746,58 +746,91 @@ class TradeCog(commands.Cog, name="Trading"):
         t = ACTIVE_TRADES.pop(tid, None)
         if not t:
             return
-            
-        initiator_db = await DiscordUser.objects.aget(discord_id=t["initiator"].id)
-        receiver_db = await DiscordUser.objects.aget(discord_id=t["receiver"].id)
-        db_trade = await Trade.objects.aget(id=t["db_id"])
 
-        for card in t["initiator_offer"]:
-            fresh_card = await UserCard.objects.aget(id=card.id)
-            if fresh_card.owner_id != initiator_db.discord_id:
-                continue
+        from django.db import transaction
+        from core.models import FavouriteCard
 
-            fresh_card.owner = receiver_db
-            fresh_card.traded_by = initiator_db
-            await fresh_card.asave()
+        @sync_to_async
+        def perform_atomic_trade():
+            with transaction.atomic():
+                initiator_db = DiscordUser.objects.select_for_update().get(discord_id=t["initiator"].id)
+                receiver_db = DiscordUser.objects.select_for_update().get(discord_id=t["receiver"].id)
+                db_trade = Trade.objects.select_for_update().get(id=t["db_id"])
 
-            from core.utils import clear_card_from_lineups
-            await clear_card_from_lineups(fresh_card.id)
+                init_ids = [c.id for c in t["initiator_offer"]]
+                recv_ids = [c.id for c in t["receiver_offer"]]
+                all_ids = sorted(set(init_ids + recv_ids))
 
-            await TradeItem.objects.acreate(
-                trade=db_trade,
-                card=fresh_card,
-                sender=initiator_db,
-                receiver=receiver_db,
+                locked_cards = {
+                    uc.id: uc
+                    for uc in UserCard.objects.select_for_update().filter(id__in=all_ids)
+                }
+
+                # Strictly verify EVERY card on BOTH sides is still owned by the expected user
+                for cid in init_ids:
+                    uc = locked_cards.get(cid)
+                    if not uc or uc.owner_id != initiator_db.discord_id:
+                        db_trade.status = "CANCELLED"
+                        db_trade.save()
+                        return "MISSING_CARD", db_trade, initiator_db, receiver_db, []
+                for cid in recv_ids:
+                    uc = locked_cards.get(cid)
+                    if not uc or uc.owner_id != receiver_db.discord_id:
+                        db_trade.status = "CANCELLED"
+                        db_trade.save()
+                        return "MISSING_CARD", db_trade, initiator_db, receiver_db, []
+
+                transferred_ids = []
+                for cid in init_ids:
+                    uc = locked_cards[cid]
+                    uc.owner = receiver_db
+                    uc.traded_by = initiator_db
+                    uc.save(update_fields=["owner", "traded_by"])
+                    FavouriteCard.objects.filter(owner=initiator_db, card=uc).delete()
+                    TradeItem.objects.create(
+                        trade=db_trade, card=uc, sender=initiator_db, receiver=receiver_db
+                    )
+                    transferred_ids.append(cid)
+
+                for cid in recv_ids:
+                    uc = locked_cards[cid]
+                    uc.owner = initiator_db
+                    uc.traded_by = receiver_db
+                    uc.save(update_fields=["owner", "traded_by"])
+                    FavouriteCard.objects.filter(owner=receiver_db, card=uc).delete()
+                    TradeItem.objects.create(
+                        trade=db_trade, card=uc, sender=receiver_db, receiver=initiator_db
+                    )
+                    transferred_ids.append(cid)
+
+                initiator_db.cards_collected = max(0, initiator_db.cards_collected - len(init_ids) + len(recv_ids))
+                receiver_db.cards_collected = max(0, receiver_db.cards_collected - len(recv_ids) + len(init_ids))
+                initiator_db.save(update_fields=["cards_collected"])
+                receiver_db.save(update_fields=["cards_collected"])
+
+                db_trade.status = "COMPLETED"
+                db_trade.completed_at = datetime.now(timezone.utc)
+                db_trade.save()
+
+                if init_ids or recv_ids:
+                    TradeObjectiveLog.objects.get_or_create(trade=db_trade, user=initiator_db)
+                    TradeObjectiveLog.objects.get_or_create(trade=db_trade, user=receiver_db)
+
+                return "OK", db_trade, initiator_db, receiver_db, transferred_ids
+
+        status, db_trade, initiator_db, receiver_db, transferred_ids = await perform_atomic_trade()
+        if status != "OK":
+            await t["channel"].send(
+                "❌ **Trade Cancelled Automatically:** One or more offered cards are no longer owned by the sender (traded, gifted, or consumed mid-trade)."
             )
+            return
 
-        for card in t["receiver_offer"]:
-            fresh_card = await UserCard.objects.aget(id=card.id)
-            if fresh_card.owner_id != receiver_db.discord_id:
-                continue
-
-            fresh_card.owner = initiator_db
-            fresh_card.traded_by = receiver_db
-            await fresh_card.asave()
-
-            from core.utils import clear_card_from_lineups
-            await clear_card_from_lineups(fresh_card.id)
-
-            await TradeItem.objects.acreate(
-                trade=db_trade,
-                card=fresh_card,
-                sender=receiver_db,
-                receiver=initiator_db,
-            )
-
-        db_trade.status = "COMPLETED"
-        db_trade.completed_at = datetime.now(timezone.utc)
-        await db_trade.asave()
+        from core.utils import clear_card_from_lineups
+        for cid in transferred_ids:
+            await clear_card_from_lineups(cid)
 
         if t["initiator_offer"] or t["receiver_offer"]:
-            await TradeObjectiveLog.objects.acreate(trade=db_trade, user=initiator_db)
             await update_objective_progress(initiator_db, "perform_trade")
-            
-            await TradeObjectiveLog.objects.acreate(trade=db_trade, user=receiver_db)
             await update_objective_progress(receiver_db, "perform_trade")
 
         embed = discord.Embed(

@@ -38,6 +38,21 @@ from .models import (
     WeeklyObjectiveTemplate,
     UserWeeklyObjective,
     WeeklyObjectiveRewardPoolItem,
+    GameEvent,
+    UserSBCCompletion,
+    PendingPlayerPick,
+    UserCardSimStats,
+    SimMatchRecord,
+    StarPassSeason,
+    StarPassTier,
+    UserStarPass,
+    UserStarPassClaim,
+    StreakRewardMilestone,
+    UserStreakClaim,
+    ReferralMilestone,
+    SimTrophyMilestone,
+    UserSimTrophyMilestoneClaim,
+    TopGGVoteLog,
 )
 
 
@@ -96,9 +111,9 @@ class RateConfigAdmin(admin.ModelAdmin):
             if config.category == "PACK_PREMIUM":
                 ovr_defaults = [
                     (86, 87, 50.0),
-                    (87, 90, 30.0),
-                    (91, 92, 15.0),
-                    (93, 94, 5.0),
+                    (88, 90, 30.0),
+                    (91, 93, 15.0),
+                    (94, 96, 5.0),
                 ]
             elif config.category == "PACK_EVENT":
                 ovr_defaults = [
@@ -132,6 +147,8 @@ class DiscordUserAdmin(admin.ModelAdmin):
         "discord_id",
         "username",
         "points",
+        "xp",
+        "daily_streak",
         "wins",
         "losses",
         "cards_collected",
@@ -150,7 +167,8 @@ class DiscordUserAdmin(admin.ModelAdmin):
     fieldsets = (
         (None, {
             "fields": (
-                "discord_id", "username", "points",
+                "discord_id", "username", "points", "xp",
+                "daily_streak", "longest_daily_streak", "last_streak_date", "streak_cycle_id",
                 "wins", "losses", "draws", "cards_collected",
                 "is_premium", "is_booster", "is_admin", "is_inventory_private",
             )
@@ -219,10 +237,14 @@ class DiscordUserAdmin(admin.ModelAdmin):
 
 @admin.register(CardTemplate)
 class CardTemplateAdmin(admin.ModelAdmin):
-    list_display: Sequence[str] = ("name", "ovr", "rarity", "position", "card_type", "event_name", "premium_type")
-    list_filter: Sequence[str] = ("rarity", "card_type", "position", "event_name", "premium_type")
+    list_display: Sequence[str] = (
+        "name", "ovr", "rarity", "position", "card_type", "event_name", "is_unobtainable", "premium_type"
+    )
+    list_editable: Sequence[str] = ("is_unobtainable",)
+    list_filter: Sequence[str] = ("is_unobtainable", "rarity", "card_type", "position", "event_name", "premium_type")
     search_fields: Sequence[str] = ("name", "club", "event_name")
     readonly_fields: Sequence[str] = ()
+    actions = ["mark_out_of_packs", "restore_to_packs"]
     fieldsets = (
         (None, {
             "fields": (
@@ -230,8 +252,8 @@ class CardTemplateAdmin(admin.ModelAdmin):
                 "attack_stat", "defence_stat", "ovr", "rarity",
             )
         }),
-        ("Card Type Options", {
-            "fields": ("card_type", "premium_type"),
+        ("Card Type & Availability Options", {
+            "fields": ("card_type", "premium_type", "is_unobtainable"),
         }),
         ("Boosts", {
             "fields": ("attack_boost_pct", "defence_boost_pct"),
@@ -242,6 +264,16 @@ class CardTemplateAdmin(admin.ModelAdmin):
             "classes": ("collapse",),
         }),
     )
+
+    @admin.action(description="🚫 Mark selected cards Out of Packs (Unobtainable)")
+    def mark_out_of_packs(self, request, queryset):
+        updated = queryset.update(is_unobtainable=True)
+        self.message_user(request, f"Marked {updated} card(s) as Out of Packs (still tradeable).")
+
+    @admin.action(description="✅ Restore selected cards to Packs & Spawns")
+    def restore_to_packs(self, request, queryset):
+        updated = queryset.update(is_unobtainable=False)
+        self.message_user(request, f"Restored {updated} card(s) to Packs & Spawns.")
 
     class Media:
         js = (
@@ -290,14 +322,15 @@ class LineupAdmin(admin.ModelAdmin):
 @admin.register(PromoCode)
 class PromoCodeAdmin(admin.ModelAdmin):
     list_display: Sequence[str] = (
-        "code", "reward_type", "reward_pack", "reward_pack_amount", "uses", "max_uses", "expires_at"
+        "code", "reward_type", "reward_pack", "reward_logo", "reward_manager",
+        "reward_pack_amount", "uses", "max_uses", "expires_at"
     )
     list_filter: Sequence[str] = ("reward_type",)
     search_fields: Sequence[str] = ("code",)
-    autocomplete_fields: Sequence[str] = ["reward_card", "reward_pack"]
+    autocomplete_fields: Sequence[str] = ["reward_card", "reward_pack", "reward_logo", "reward_manager"]
     fieldsets = (
         (None, {"fields": ("code", "reward_type", "uses", "max_uses", "expires_at")}),
-        ("Points / Specific Card", {"fields": ("reward_points", "reward_card")}),
+        ("Points / Specific Card / Logo / Manager", {"fields": ("reward_points", "reward_card", "reward_logo", "reward_manager")}),
         ("Existing Pack Reward (Pack Wallet)", {"fields": ("reward_pack", "reward_pack_amount")}),
         (
             "Inline Customised Pack (Optional — used if Reward Type is Custom Pack & no Existing Pack selected)",
@@ -351,13 +384,43 @@ class SBCRequirementInline(admin.TabularInline):
     autocomplete_fields: Sequence[str] = ["specific_template"]
 
 
+@admin.register(GameEvent)
+class GameEventAdmin(admin.ModelAdmin):
+    list_display: Sequence[str] = ("name", "slug", "pack", "start_date", "end_date", "is_active", "auto_retire_cards_on_end")
+    list_filter: Sequence[str] = ("is_active", "auto_retire_cards_on_end")
+    search_fields: Sequence[str] = ("name", "slug")
+    prepopulated_fields = {"slug": ("name",)}
+    autocomplete_fields: Sequence[str] = ["pack"]
+    actions = ["retire_event_cards_now"]
+
+    @admin.action(description="🚫 Retire matching event cards (mark Out of Packs) & deactivate event")
+    def retire_event_cards_now(self, request, queryset):
+        total_cards = 0
+        for ev in queryset:
+            total_cards += CardTemplate.objects.filter(event_name__iexact=ev.name).update(is_unobtainable=True)
+            ev.is_active = False
+            ev.save(update_fields=["is_active"])
+            ev.sbcs.update(is_active=False)
+        self.message_user(request, f"Retired {queryset.count()} event(s) and marked {total_cards} card(s) Out of Packs.")
+
+
 @admin.register(SBC)
 class SBCAdmin(admin.ModelAdmin):
-    list_display: Sequence[str] = ("name", "reward_card", "reward_pack", "is_active", "end_date")
-    list_filter: Sequence[str] = ("is_active", "end_date")
+    list_display: Sequence[str] = (
+        "name", "event", "reward_card", "reward_pack", "reward_pack_count",
+        "is_active", "start_date", "end_date", "max_completions_per_user", "cooldown_hours"
+    )
+    list_filter: Sequence[str] = ("is_active", "event", "end_date")
     search_fields: Sequence[str] = ("name",)
-    autocomplete_fields: Sequence[str] = ["reward_card", "reward_pack"]
+    autocomplete_fields: Sequence[str] = ["event", "reward_card", "reward_pack"]
     inlines: Sequence[type] = [SBCRequirementInline]
+
+
+@admin.register(UserSBCCompletion)
+class UserSBCCompletionAdmin(admin.ModelAdmin):
+    list_display: Sequence[str] = ("user", "sbc", "completed_at")
+    list_filter: Sequence[str] = ("sbc", "completed_at")
+    search_fields: Sequence[str] = ("user__username", "sbc__name")
 
 
 @admin.register(PremiumRole)
@@ -367,6 +430,13 @@ class PremiumRoleAdmin(admin.ModelAdmin):
 
 
 class PackAdminForm(forms.ModelForm):
+    event_name_filter = forms.MultipleChoiceField(
+        choices=[],
+        required=False,
+        widget=forms.CheckboxSelectMultiple,
+        help_text="Select 1 or MULTIPLE events for this pack/player pick (leave all unchecked for Any Event).",
+    )
+
     class Meta:
         model = Pack
         fields = '__all__'
@@ -374,16 +444,23 @@ class PackAdminForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         try:
-            # Populate event_name_filter choices
-            event_names = list(CardTemplate.objects.exclude(event_name__isnull=True).exclude(event_name="").values_list('event_name', flat=True).distinct())
-            event_choices = [("", "--- Any Event ---")] + [(name, name) for name in sorted(event_names)]
-            self.fields['event_name_filter'] = forms.ChoiceField(
-                choices=event_choices,
-                required=False,
-                help_text="Require specific event name (dropdown from existing templates)"
+            tpl_events = set(
+                CardTemplate.objects.exclude(event_name__isnull=True)
+                .exclude(event_name="")
+                .values_list('event_name', flat=True)
+                .distinct()
             )
+            game_events = set(GameEvent.objects.values_list("name", flat=True).distinct())
+            current_vals = []
+            if self.instance and self.instance.pk and self.instance.event_name_filter:
+                current_vals = [
+                    e.strip() for e in str(self.instance.event_name_filter).split(",") if e.strip()
+                ]
+            all_events = sorted(tpl_events | game_events | set(current_vals))
+            self.fields['event_name_filter'].choices = [(name, name) for name in all_events]
+            if not self.is_bound:
+                self.initial['event_name_filter'] = current_vals
 
-            # Populate rate_config_category choices
             rate_configs = list(RateConfig.objects.values_list('category', flat=True).distinct())
             rate_choices = [("", "--- Default ---")] + [(cat, cat) for cat in sorted(rate_configs)]
             self.fields['rate_config_category'] = forms.ChoiceField(
@@ -394,18 +471,30 @@ class PackAdminForm(forms.ModelForm):
         except Exception:
             pass
 
+    def clean_event_name_filter(self):
+        selected = self.cleaned_data.get("event_name_filter") or []
+        return ", ".join(s.strip() for s in selected if s.strip()) or None
+
 
 @admin.register(Pack)
 class PackAdmin(admin.ModelAdmin):
     form = PackAdminForm
     list_display: Sequence[str] = (
-        "name", "code", "is_weekly_grant", "cooldown_days", "is_premium_only",
+        "name", "code", "is_event_pack", "is_player_pick", "pick_choices",
+        "is_weekly_grant", "cooldown_days", "is_premium_only",
         "card_type_filter", "event_name_filter", "min_ovr_filter", "max_ovr_filter",
         "rate_config_category"
     )
-    list_editable: Sequence[str] = ("is_weekly_grant",)
+    list_editable: Sequence[str] = ("is_weekly_grant", "is_event_pack", "is_player_pick")
     search_fields: Sequence[str] = ("name", "code")
-    list_filter: Sequence[str] = ("is_weekly_grant", "is_premium_only", "card_type_filter")
+    list_filter: Sequence[str] = ("is_event_pack", "is_player_pick", "is_weekly_grant", "is_premium_only", "card_type_filter")
+
+
+@admin.register(PendingPlayerPick)
+class PendingPlayerPickAdmin(admin.ModelAdmin):
+    list_display: Sequence[str] = ("user", "pack", "is_claimed", "created_at")
+    list_filter: Sequence[str] = ("is_claimed", "pack")
+    search_fields: Sequence[str] = ("user__username", "pack__name")
 
 
 @admin.register(UserPack)
@@ -416,13 +505,14 @@ class UserPackAdmin(admin.ModelAdmin):
 
 @admin.register(ObjectiveRewardPoolItem)
 class ObjectiveRewardPoolItemAdmin(admin.ModelAdmin):
-    list_display: Sequence[str] = ("name", "reward_type", "amount", "weight")
+    list_display: Sequence[str] = ("name", "reward_type", "amount", "pack", "card", "logo", "manager", "weight")
     list_filter: Sequence[str] = ("reward_type",)
+    autocomplete_fields: Sequence[str] = ["pack", "card", "logo", "manager"]
 
 
 @admin.register(DailyObjectiveTemplate)
 class DailyObjectiveTemplateAdmin(admin.ModelAdmin):
-    list_display: Sequence[str] = ("description", "objective_type", "target_amount")
+    list_display: Sequence[str] = ("description", "objective_type", "target_amount", "xp_reward")
     list_filter: Sequence[str] = ("objective_type",)
 
 
@@ -435,16 +525,21 @@ class UserDailyObjectiveAdmin(admin.ModelAdmin):
 
 @admin.register(WeeklyObjectiveRewardPoolItem)
 class WeeklyObjectiveRewardPoolItemAdmin(admin.ModelAdmin):
-    list_display: Sequence[str] = ("name", "reward_type", "amount", "pack", "card", "weight")
+    list_display: Sequence[str] = ("name", "reward_type", "amount", "pack", "card", "logo", "manager", "weight")
     list_filter: Sequence[str] = ("reward_type",)
     search_fields: Sequence[str] = ("name",)
+    autocomplete_fields: Sequence[str] = ["pack", "card", "logo", "manager"]
 
 
 @admin.register(WeeklyObjectiveTemplate)
 class WeeklyObjectiveTemplateAdmin(admin.ModelAdmin):
-    list_display: Sequence[str] = ("description", "objective_type", "target_amount", "reward_type", "reward_amount", "reward_pack", "reward_card")
+    list_display: Sequence[str] = (
+        "description", "objective_type", "target_amount", "xp_reward",
+        "reward_type", "reward_amount", "reward_pack", "reward_card", "reward_logo", "reward_manager"
+    )
     list_filter: Sequence[str] = ("objective_type", "reward_type")
     search_fields: Sequence[str] = ("description",)
+    autocomplete_fields: Sequence[str] = ["reward_pack", "reward_card", "reward_logo", "reward_manager"]
 
 
 @admin.register(UserWeeklyObjective)
@@ -456,8 +551,23 @@ class UserWeeklyObjectiveAdmin(admin.ModelAdmin):
 
 @admin.register(SimSeason)
 class SimSeasonAdmin(admin.ModelAdmin):
-    list_display = ("name", "start_date", "end_date", "is_active")
+    list_display = (
+        "name",
+        "started_by_user_id",
+        "started_by_username",
+        "start_date",
+        "end_date",
+        "is_active",
+    )
     list_filter = ("is_active",)
+    search_fields = ("name", "started_by_user_id", "started_by_username")
+
+    def save_model(self, request, obj, form, change):
+        if not change and not obj.started_by_user_id and request.user.is_authenticated:
+            obj.started_by_user_id = request.user.id
+            if not obj.started_by_username:
+                obj.started_by_username = request.user.username
+        super().save_model(request, obj, form, change)
 
 
 @admin.register(SimSeasonPlayer)
@@ -495,5 +605,94 @@ class UserOwnedManagerAdmin(admin.ModelAdmin):
 class UserManagerAdmin(admin.ModelAdmin):
     list_display = ("owner", "manager")
     search_fields = ("owner__username", "manager__name")
+
+
+@admin.register(UserCardSimStats)
+class UserCardSimStatsAdmin(admin.ModelAdmin):
+    list_display = (
+        "user_card", "matches_played", "wins", "draws", "losses",
+        "goals", "assists", "saves", "clean_sheets", "motm_awards", "yellow_cards", "red_cards"
+    )
+    search_fields = ("user_card__card_id", "user_card__template__name", "user_card__owner__username")
+
+
+@admin.register(SimMatchRecord)
+class SimMatchRecordAdmin(admin.ModelAdmin):
+    list_display = ("home_user", "home_score", "away_score", "away_user", "pen_home_score", "pen_away_score", "winner", "motm_card", "played_at")
+    list_filter = ("season", "played_at")
+    search_fields = ("home_user__username", "away_user__username")
+
+
+class StarPassTierInline(admin.TabularInline):
+    model = StarPassTier
+    extra = 1
+    autocomplete_fields: Sequence[str] = [
+        "free_pack", "free_card", "free_logo", "free_manager",
+        "premium_pack", "premium_card", "premium_logo", "premium_manager",
+    ]
+
+
+@admin.register(StarPassSeason)
+class StarPassSeasonAdmin(admin.ModelAdmin):
+    list_display = ("name", "is_active", "start_date", "end_date", "started_by_user_id", "started_by_username")
+    list_filter = ("is_active",)
+    search_fields = ("name",)
+    inlines: Sequence[type] = [StarPassTierInline]
+
+
+@admin.register(UserStarPass)
+class UserStarPassAdmin(admin.ModelAdmin):
+    list_display = ("user", "season", "xp", "has_premium_pass")
+    list_filter = ("season", "has_premium_pass")
+    search_fields = ("user__username", "user__discord_id")
+
+
+@admin.register(UserStarPassClaim)
+class UserStarPassClaimAdmin(admin.ModelAdmin):
+    list_display = ("user_pass", "tier", "track", "claimed_at")
+    list_filter = ("track", "tier__season")
+
+
+@admin.register(StreakRewardMilestone)
+class StreakRewardMilestoneAdmin(admin.ModelAdmin):
+    list_display = ("day_number", "name", "reward_type", "amount", "pack", "card", "logo", "manager", "xp_bonus")
+    autocomplete_fields: Sequence[str] = ["pack", "card", "logo", "manager"]
+
+
+@admin.register(UserStreakClaim)
+class UserStreakClaimAdmin(admin.ModelAdmin):
+    list_display = ("user", "milestone", "cycle_id", "claimed_at")
+    list_filter = ("milestone",)
+    search_fields = ("user__username",)
+
+
+@admin.register(ReferralMilestone)
+class ReferralMilestoneAdmin(admin.ModelAdmin):
+    list_display = ("required_invites", "reward_label", "reward_type", "amount", "pack", "card", "logo", "manager", "is_active")
+    list_editable = ("reward_label", "is_active")
+    list_filter = ("reward_type", "is_active")
+    autocomplete_fields: Sequence[str] = ["pack", "card", "logo", "manager"]
+
+
+@admin.register(SimTrophyMilestone)
+class SimTrophyMilestoneAdmin(admin.ModelAdmin):
+    list_display = ("required_trophies", "name", "season", "reward_type", "amount", "pack", "card", "logo", "manager", "is_active")
+    list_editable = ("is_active",)
+    list_filter = ("season", "reward_type", "is_active")
+    autocomplete_fields: Sequence[str] = ["pack", "card", "logo", "manager"]
+
+
+@admin.register(UserSimTrophyMilestoneClaim)
+class UserSimTrophyMilestoneClaimAdmin(admin.ModelAdmin):
+    list_display = ("user", "season", "milestone", "claimed_at")
+    list_filter = ("season", "milestone")
+    search_fields = ("user__username", "user__discord_id")
+
+
+@admin.register(TopGGVoteLog)
+class TopGGVoteLogAdmin(admin.ModelAdmin):
+    list_display = ("user", "is_weekend", "packs_granted", "points_granted", "voted_at")
+    list_filter = ("is_weekend", "voted_at")
+    search_fields = ("user__username", "user__discord_id")
 
 

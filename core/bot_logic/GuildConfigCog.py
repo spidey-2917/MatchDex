@@ -11,7 +11,10 @@ class GuildConfigCog(commands.Cog, name="Server Config"):
         self.bot = bot
 
     config_group = app_commands.Group(
-        name="config", description="Configure server-specific bot behavior"
+        name="config",
+        description="Configure server-specific bot behavior",
+        default_permissions=discord.Permissions(administrator=True),
+        guild_only=True,
     )
 
     @config_group.command(
@@ -20,7 +23,7 @@ class GuildConfigCog(commands.Cog, name="Server Config"):
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def spawn_channel(
-        self, interaction: discord.Interaction, channel: discord.abc.GuildChannel
+        self, interaction: discord.Interaction, channel: discord.TextChannel
     ):
         if interaction.guild_id and await self.bot.is_guild_blacklisted(interaction.guild_id):
             invite = (getattr(settings, "discord_invite", "") or "").strip()
@@ -53,7 +56,7 @@ class GuildConfigCog(commands.Cog, name="Server Config"):
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def log_channel(
-        self, interaction: discord.Interaction, channel: discord.abc.GuildChannel
+        self, interaction: discord.Interaction, channel: discord.TextChannel
     ):
         await interaction.response.defer(ephemeral=True)
 

@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 
 # ── Data Classes ──────────────────────────────────────────────────
@@ -38,9 +38,45 @@ class PlayerSnapshot:
     ovr: int
     slot: str = ""  # e.g. "at1", "gk", "md3"
     yellow_cards: int = 0
+    red_cards: int = 0
     is_sent_off: bool = False
     is_injured: bool = False
     is_premium: bool = False
+    # Persistent card identity & per-match stats
+    user_card_id: Optional[int] = None
+    template_id: Optional[int] = None
+    display_name: str = ""
+    goals: int = 0
+    assists: int = 0
+    shots: int = 0
+    shots_on_target: int = 0
+    saves: int = 0
+    goals_conceded: int = 0
+    clean_sheet: bool = False
+    match_rating: float = 6.0
+    is_motm: bool = False
+
+    def to_stat_dict(self, side: str) -> dict:
+        return {
+            "side": side,
+            "user_card_id": self.user_card_id,
+            "template_id": self.template_id,
+            "name": self.display_name or self.name,
+            "short_name": self.name,
+            "position": self.position,
+            "ovr": self.ovr,
+            "goals": self.goals,
+            "assists": self.assists,
+            "shots": self.shots,
+            "shots_on_target": self.shots_on_target,
+            "saves": self.saves,
+            "goals_conceded": self.goals_conceded,
+            "clean_sheet": self.clean_sheet,
+            "yellow_cards": self.yellow_cards,
+            "red_cards": self.red_cards,
+            "rating": round(self.match_rating, 2),
+            "is_motm": self.is_motm,
+        }
 
 
 def calculate_duel_win_probability(stat_a: float, stat_b: float, k: float = 0.22) -> float:
@@ -120,6 +156,9 @@ class MatchResult:
     away_shots_on_target: int = 0
     home_cards: List[str] = field(default_factory=list)
     away_cards: List[str] = field(default_factory=list)
+    home_player_stats: List[dict] = field(default_factory=list)
+    away_player_stats: List[dict] = field(default_factory=list)
+    motm: Optional[dict] = None
 
 
 # ── Visual Interface Helpers (RFM27 Pitch Radar & Momentum) ──────────
@@ -266,6 +305,35 @@ def normalize_formation_str(f: str) -> str:
     return (str(f) if f else "").replace("-", "").strip().lower()
 
 
+def _normalize_tactic_str(t: str) -> str:
+    """Normalize tactic aliases e.g. 'Counter Attack' -> 'counter', 'Attack' -> 'attacking'."""
+    s = (str(t) if t else "").strip().lower()
+    aliases = {
+        "attack": "attacking",
+        "defend": "defensive",
+        "defence": "defensive",
+        "counter attack": "counter",
+        "counter_attack": "counter",
+        "counter-attack": "counter",
+        "counter attacking": "counter",
+        "counter_attacking": "counter",
+    }
+    return aliases.get(s, s)
+
+
+def _normalize_boost_type(b_type: str) -> str:
+    """Normalize boost type aliases so both ATTACK and ATTACKING, DEFENCE and DEFENSE, etc. work."""
+    s = (str(b_type) if b_type else "").strip().upper()
+    aliases = {
+        "ATTACK": "ATTACKING",
+        "DEFENSE": "DEFENCE",
+        "COUNTER": "COUNTER_ATTACKING",
+        "COUNTER_ATTACK": "COUNTER_ATTACKING",
+        "MID": "MIDFIELD",
+    }
+    return aliases.get(s, s)
+
+
 def calculate_manager_boosts(manager, formation: str, tactic: str):
     """
     Computes dynamic manager boosts based on formation, tactic matching, and manager rarity/category.
@@ -297,21 +365,27 @@ def calculate_manager_boosts(manager, formation: str, tactic: str):
 
     def _apply_rate(b_type: str, rate: float):
         nonlocal att_mult, mid_mult, def_mult, clearance_bonus
-        if b_type == "ATTACKING":
+        norm_b = _normalize_boost_type(b_type)
+        if norm_b == "ATTACKING":
             att_mult *= (1.0 + rate)
-        elif b_type == "DEFENCE":
+        elif norm_b == "DEFENCE":
             def_mult *= (1.0 + rate)
-        elif b_type == "BALANCED":
+        elif norm_b == "MIDFIELD":
+            mid_mult *= (1.0 + rate)
+        elif norm_b == "BALANCED":
             att_mult *= (1.0 + rate)
             mid_mult *= (1.0 + rate)
             def_mult *= (1.0 + rate)
-        elif b_type == "COUNTER_ATTACKING":
+        elif norm_b == "COUNTER_ATTACKING":
             clearance_bonus += rate
 
     # 1. Formation Synergy
     if norm_pref in ("all", norm_form):
-        b_type = getattr(manager, "formation_boost_type", None) or getattr(manager, "boost_type", "ATTACKING")
-        base_pct = getattr(manager, "formation_boost_pct", 5) or 5
+        b_type = _normalize_boost_type(
+            getattr(manager, "formation_boost_type", None) or getattr(manager, "boost_type", "ATTACKING")
+        )
+        raw_pct = getattr(manager, "formation_boost_pct", None)
+        base_pct = 5 if raw_pct is None else raw_pct
         pct = base_pct * rarity_mult
         rate = pct / 100.0
         primary_type = b_type
@@ -320,8 +394,8 @@ def calculate_manager_boosts(manager, formation: str, tactic: str):
 
     # 2. Tactic Synergy
     pref_tactic = getattr(manager, "preferred_tactic", "ALL") or "ALL"
-    if pref_tactic.upper() == "ALL" or pref_tactic.lower() == (tactic or "").lower():
-        t_type = getattr(manager, "tactic_boost_type", "NONE")
+    if pref_tactic.strip().upper() == "ALL" or _normalize_tactic_str(pref_tactic) == _normalize_tactic_str(tactic):
+        t_type = _normalize_boost_type(getattr(manager, "tactic_boost_type", "NONE"))
         t_base_pct = getattr(manager, "tactic_boost_pct", 0) or 0
         t_pct = t_base_pct * rarity_mult
         if t_type and t_type != "NONE" and t_pct > 0:
@@ -368,10 +442,10 @@ def calculate_logo_boosts(logo, tactic: str, fallback_bonus: int = 0):
     flat_gk = passive_flat
 
     pref_tactic = getattr(logo, "preferred_tactic", "ALL") or "ALL"
-    tactic_matches = (pref_tactic.upper() == "ALL") or (pref_tactic.lower() == (tactic or "").lower())
+    tactic_matches = (pref_tactic.strip().upper() == "ALL") or (_normalize_tactic_str(pref_tactic) == _normalize_tactic_str(tactic))
 
     if tactic_matches:
-        b_type = getattr(logo, "boost_type", "FLAT") or "FLAT"
+        b_type = _normalize_boost_type(getattr(logo, "boost_type", "FLAT") or "FLAT")
         b_val = float(getattr(logo, "boost_val", 0) or 0)
         if b_val > 0:
             if b_type == "FLAT":
@@ -379,17 +453,19 @@ def calculate_logo_boosts(logo, tactic: str, fallback_bonus: int = 0):
                 flat_mid += b_val
                 flat_def += b_val
                 flat_gk += b_val
-            elif b_type == "ATTACK":
+            elif b_type == "ATTACKING":
                 att_mult *= (1.0 + b_val / 100.0)
             elif b_type == "DEFENCE":
                 def_mult *= (1.0 + b_val / 100.0)
                 gk_mult *= (1.0 + b_val / 100.0)
+            elif b_type == "MIDFIELD":
+                mid_mult *= (1.0 + b_val / 100.0)
             elif b_type == "BALANCED":
                 att_mult *= (1.0 + b_val / 100.0)
                 mid_mult *= (1.0 + b_val / 100.0)
                 def_mult *= (1.0 + b_val / 100.0)
                 gk_mult *= (1.0 + b_val / 100.0)
-            elif b_type == "COUNTER":
+            elif b_type == "COUNTER_ATTACKING":
                 clearance_bonus += (b_val / 100.0)
                 att_mult *= (1.0 + (b_val * 0.5) / 100.0)
                 def_mult *= (1.0 + (b_val * 0.5) / 100.0)
@@ -451,6 +527,7 @@ def build_team_data(
                 card_ovr = max(card_ovr, int(round(card_ovr * 1.08)))
 
             pos = getattr(t, "position", "CM")
+            is_user_card = hasattr(card, "template")
             snap = PlayerSnapshot(
                 name=getattr(t, "name", "Player"),
                 position=pos,
@@ -459,6 +536,9 @@ def build_team_data(
                 ovr=card_ovr,
                 slot="",
                 is_premium=is_premium,
+                user_card_id=getattr(card, "id", None) if is_user_card else None,
+                template_id=getattr(t, "id", None),
+                display_name=getattr(t, "display_name", None) or getattr(t, "name", "Player"),
             )
         players.append(snap)
 
@@ -857,30 +937,10 @@ class MatchSimulationSession:
             avail_players = [p for p in card_team.players if not p.is_sent_off and p.position != "GK"]
             if avail_players:
                 fouler = random.choice(avail_players)
-                fouler.yellow_cards += 1
                 card_zone = 1 if is_home_card else 3
 
-                if fouler.yellow_cards == 2:
-                    fouler.is_sent_off = True
-                    _recalculate_ratings(card_team)
-                    if is_home_card:
-                        self.home_cards.append("red")
-                        self.current_home_momentum = max(15.0, self.current_home_momentum - 6.0)
-                    else:
-                        self.away_cards.append("red")
-                        self.current_home_momentum = min(85.0, self.current_home_momentum + 6.0)
-
-                    step_events.append(MatchEvent(
-                        minute=minute,
-                        text=_CARD_RED_TEMPLATES[0].format(player=fouler.name),
-                        event_type="card",
-                        team_side=card_side,
-                        phase_title="🟥 RED CARD (2nd Yellow)",
-                        zone=card_zone,
-                        home_momentum=int(round(self.current_home_momentum)),
-                        card_type="red",
-                    ))
-                elif random.random() < 0.02:  # direct red
+                if random.random() < 0.02:  # Straight red (does NOT add a yellow card)
+                    fouler.red_cards += 1
                     fouler.is_sent_off = True
                     _recalculate_ratings(card_team)
                     if is_home_card:
@@ -901,21 +961,44 @@ class MatchSimulationSession:
                         card_type="red",
                     ))
                 else:
-                    if is_home_card:
-                        self.home_cards.append("yellow")
-                    else:
-                        self.away_cards.append("yellow")
+                    fouler.yellow_cards += 1
+                    if fouler.yellow_cards >= 2:
+                        fouler.red_cards += 1
+                        fouler.is_sent_off = True
+                        _recalculate_ratings(card_team)
+                        if is_home_card:
+                            self.home_cards.append("red")
+                            self.current_home_momentum = max(15.0, self.current_home_momentum - 6.0)
+                        else:
+                            self.away_cards.append("red")
+                            self.current_home_momentum = min(85.0, self.current_home_momentum + 6.0)
 
-                    step_events.append(MatchEvent(
-                        minute=minute,
-                        text=random.choice(_CARD_YELLOW_TEMPLATES).format(player=fouler.name),
-                        event_type="card",
-                        team_side=card_side,
-                        phase_title="🟨 YELLOW CARD",
-                        zone=card_zone,
-                        home_momentum=int(round(self.current_home_momentum)),
-                        card_type="yellow",
-                    ))
+                        step_events.append(MatchEvent(
+                            minute=minute,
+                            text=_CARD_RED_TEMPLATES[0].format(player=fouler.name),
+                            event_type="card",
+                            team_side=card_side,
+                            phase_title="🟥 RED CARD (2nd Yellow)",
+                            zone=card_zone,
+                            home_momentum=int(round(self.current_home_momentum)),
+                            card_type="red",
+                        ))
+                    else:
+                        if is_home_card:
+                            self.home_cards.append("yellow")
+                        else:
+                            self.away_cards.append("yellow")
+
+                        step_events.append(MatchEvent(
+                            minute=minute,
+                            text=random.choice(_CARD_YELLOW_TEMPLATES).format(player=fouler.name),
+                            event_type="card",
+                            team_side=card_side,
+                            phase_title="🟨 YELLOW CARD",
+                            zone=card_zone,
+                            home_momentum=int(round(self.current_home_momentum)),
+                            card_type="yellow",
+                        ))
 
         # ── Phase State Machine ──────────────────────────────────
         # Phase 1: MIDDLE (Midfield Battle)
@@ -1056,6 +1139,8 @@ class MatchSimulationSession:
 
             if is_penalty:
                 shooter = _pick_shooter(attacking_team)
+                def_gk = defending_team.gk
+                shooter.shots += 1
                 if atk_side == "home":
                     self.home_total_shots += 1
                 else:
@@ -1063,6 +1148,10 @@ class MatchSimulationSession:
 
                 p_roll = random.random()
                 if p_roll < 0.75:
+                    shooter.shots_on_target += 1
+                    shooter.goals += 1
+                    if def_gk:
+                        def_gk.goals_conceded += 1
                     if atk_side == "home":
                         self.home_score += 1
                         self.home_shots_on_target += 1
@@ -1085,6 +1174,9 @@ class MatchSimulationSession:
                         is_shot_on_target=True,
                     ))
                 elif p_roll < 0.90:
+                    shooter.shots_on_target += 1
+                    if def_gk:
+                        def_gk.saves += 1
                     if atk_side == "home":
                         self.home_shots_on_target += 1
                     else:
@@ -1119,6 +1211,7 @@ class MatchSimulationSession:
                 # Open Play Shot
                 shooter = _pick_shooter(attacking_team)
                 gk = defending_team.gk or PlayerSnapshot("Goalkeeper", "GK", 50, 50, 50)
+                shooter.shots += 1
 
                 if atk_side == "home":
                     self.home_total_shots += 1
@@ -1155,6 +1248,10 @@ class MatchSimulationSession:
                 shot_roll = random.uniform(0.0, 1.0)
 
                 if shot_roll < goal_prob:
+                    shooter.shots_on_target += 1
+                    shooter.goals += 1
+                    if defending_team.gk:
+                        defending_team.gk.goals_conceded += 1
                     if atk_side == "home":
                         self.home_score += 1
                         self.home_shots_on_target += 1
@@ -1166,6 +1263,7 @@ class MatchSimulationSession:
 
                     assister = _calculate_assist(attacking_team, shooter)
                     if assister:
+                        assister.assists += 1
                         goal_text = random.choice(_GOAL_TEMPLATES).format(shooter=shooter.name) + f" *(Assist: {assister.name})*"
                         assist_name = assister.name
                     else:
@@ -1187,6 +1285,9 @@ class MatchSimulationSession:
                     ))
                 else:
                     if shot_roll < (goal_prob + 0.28):
+                        shooter.shots_on_target += 1
+                        if defending_team.gk:
+                            defending_team.gk.saves += 1
                         if atk_side == "home":
                             self.home_shots_on_target += 1
                         else:
@@ -1236,9 +1337,67 @@ class MatchSimulationSession:
             home_momentum=int(round(self.current_home_momentum)),
         ))
 
+    def _compute_player_ratings(self) -> Optional[dict]:
+        """Computes 3.0-10.0 match ratings, GK clean sheets, and picks the Man of the Match."""
+        all_candidates: list[tuple[PlayerSnapshot, str]] = []
+
+        for side, team, team_score, opp_score in (
+            ("home", self.home, self.home_score, self.away_score),
+            ("away", self.away, self.away_score, self.home_score),
+        ):
+            won = team_score > opp_score
+            drew = team_score == opp_score
+            for p in team.players:
+                p.is_motm = False
+                p.clean_sheet = (p.position == "GK" and opp_score == 0)
+
+                rating = 6.0
+                rating += 1.2 * p.goals
+                rating += 0.7 * p.assists
+                rating += 0.15 * p.shots_on_target
+                rating += 0.35 * p.saves
+                if p.clean_sheet:
+                    rating += 0.8
+                if p.position == "GK":
+                    rating -= 0.35 * p.goals_conceded
+                rating -= 0.3 * p.yellow_cards
+                rating -= 1.5 * p.red_cards
+                if won:
+                    rating += 0.4
+                elif drew:
+                    rating += 0.1
+                else:
+                    rating -= 0.2
+
+                p.match_rating = round(max(3.0, min(10.0, rating)), 2)
+                all_candidates.append((p, side))
+
+        if not all_candidates:
+            return None
+
+        def _motm_key(entry: tuple[PlayerSnapshot, str]):
+            p, side = entry
+            is_winner = (
+                (side == "home" and self.home_score > self.away_score)
+                or (side == "away" and self.away_score > self.home_score)
+            )
+            return (
+                p.match_rating,
+                1 if is_winner else 0,
+                p.goals + p.assists + p.saves,
+                p.ovr,
+            )
+
+        motm_player, motm_side = max(all_candidates, key=_motm_key)
+        motm_player.is_motm = True
+        return motm_player.to_stat_dict(motm_side)
+
     def get_result(self) -> MatchResult:
         order = {"possession": 1, "card": 2, "chance": 3, "save": 4, "miss": 5, "goal": 6, "half_time": 7, "full_time": 8}
         sorted_events = sorted(self.all_events, key=lambda e: (e.minute, order.get(e.event_type, 99)))
+        motm = self._compute_player_ratings()
+        home_stats = [p.to_stat_dict("home") for p in self.home.players]
+        away_stats = [p.to_stat_dict("away") for p in self.away.players]
         return MatchResult(
             home_score=self.home_score,
             away_score=self.away_score,
@@ -1251,6 +1410,9 @@ class MatchSimulationSession:
             away_shots_on_target=self.away_shots_on_target,
             home_cards=self.home_cards,
             away_cards=self.away_cards,
+            home_player_stats=home_stats,
+            away_player_stats=away_stats,
+            motm=motm,
         )
 
     def run_all(self) -> MatchResult:

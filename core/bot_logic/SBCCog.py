@@ -19,8 +19,13 @@ def meets_requirement(card, req):
         return False
     if req.required_rarity and card.template.rarity != req.required_rarity:
         return False
-    if req.required_club and card.template.club != req.required_club:
+    if req.required_club and (card.template.club or "").strip().lower() != req.required_club.strip().lower():
         return False
+    if getattr(req, "required_event", None):
+        allowed_events = [e.strip().lower() for e in str(req.required_event).split(",") if e.strip()]
+        card_ev = (card.template.event_name or "").strip().lower()
+        if allowed_events and card_ev not in allowed_events:
+            return False
     if req.required_position and card.template.position != req.required_position:
         return False
     return True
@@ -127,6 +132,27 @@ class SBCAddView(CardListView):
         await self.update_view(interaction)
 
 
+def get_active_sbcs_queryset(now=None):
+    """Returns only currently live SBCs (enforcing is_active, start/end dates, and linked GameEvent window)."""
+    from django.db.models import Q
+    from django.utils import timezone
+    from core.utils import retire_expired_events
+
+    retire_expired_events()
+    now = now or timezone.now()
+    return SBC.objects.filter(is_active=True).filter(
+        Q(start_date__isnull=True) | Q(start_date__lte=now),
+        Q(end_date__isnull=True) | Q(end_date__gte=now),
+    ).filter(
+        Q(event__isnull=True)
+        | (
+            Q(event__is_active=True)
+            & Q(event__start_date__lte=now)
+            & Q(event__end_date__gte=now)
+        )
+    )
+
+
 class SBCCog(commands.Cog, name="Squad Building Challenges"):
     def __init__(self, bot):
         self.bot = bot
@@ -135,62 +161,120 @@ class SBCCog(commands.Cog, name="Squad Building Challenges"):
     async def sbc_autocomplete(self, interaction: discord.Interaction, current: str):
         @sync_to_async
         def get_sbcs():
-            qs = SBC.objects.filter(is_active=True)
+            qs = get_active_sbcs_queryset().select_related("event")
             if current:
                 qs = qs.filter(name__icontains=current)
             return list(qs[:25])
 
         sbcs = await get_sbcs()
-        return [app_commands.Choice(name=s.name, value=str(s.id)) for s in sbcs]
+        choices = []
+        for s in sbcs:
+            ev_tag = f" [{s.event.name}]" if s.event_id else ""
+            choices.append(app_commands.Choice(name=f"{s.name}{ev_tag}"[:100], value=str(s.id)))
+        return choices
 
     @app_commands.command(name="sbc", description="Complete a Squad Building Challenge")
     @app_commands.autocomplete(sbc_id=sbc_autocomplete)
     async def sbc_cmd(self, interaction: discord.Interaction, sbc_id: str):
         await interaction.response.defer(ephemeral=True)
-        
-        try:
-            sbc = await SBC.objects.prefetch_related("requirements").aget(id=int(sbc_id))
-        except (ValueError, SBC.DoesNotExist):
-            return await interaction.followup.send("Invalid SBC selected.", ephemeral=True)
-
-        if not sbc.is_active:
-            return await interaction.followup.send("This SBC is no longer active.", ephemeral=True)
+        from django.utils import timezone
+        from core.models import FavouriteCard, Lineup, UserSBCCompletion
 
         @sync_to_async
-        def get_user_inventory():
-            user, _ = DiscordUser.objects.get_or_create(discord_id=interaction.user.id, defaults={"username": interaction.user.name})
-            cards = list(UserCard.objects.filter(owner=user).select_related("template").order_by("template__ovr"))
-            requirements = list(sbc.requirements.select_related("specific_template").all())
-            return user, cards, requirements
+        def load_sbc_context():
+            now = timezone.now()
+            sbc_obj = get_active_sbcs_queryset(now).select_related("event", "reward_card", "reward_pack").prefetch_related("requirements__specific_template").filter(id=int(sbc_id)).first()
+            if not sbc_obj:
+                return None, "INACTIVE", None, None, None, None
 
-        user, inventory, requirements = await get_user_inventory()
+            user, _ = DiscordUser.objects.get_or_create(discord_id=interaction.user.id, defaults={"username": interaction.user.name})
+
+            # Check per-user completion cap & cooldown
+            if sbc_obj.max_completions_per_user > 0:
+                done_count = UserSBCCompletion.objects.filter(user=user, sbc=sbc_obj).count()
+                if done_count >= sbc_obj.max_completions_per_user:
+                    return sbc_obj, f"LIMIT:{sbc_obj.max_completions_per_user}", user, [], [], None
+            if sbc_obj.cooldown_hours and sbc_obj.cooldown_hours > 0:
+                last_comp = UserSBCCompletion.objects.filter(user=user, sbc=sbc_obj).order_by("-completed_at").first()
+                if last_comp:
+                    elapsed_h = (now - last_comp.completed_at).total_seconds() / 3600.0
+                    if elapsed_h < sbc_obj.cooldown_hours:
+                        rem_ts = int(last_comp.completed_at.timestamp() + sbc_obj.cooldown_hours * 3600)
+                        return sbc_obj, f"COOLDOWN:{rem_ts}", user, [], [], None
+
+            # Exclude locked/favourited cards and active lineup cards from SBC auto-fill & sacrifice
+            fav_ids = set(FavouriteCard.objects.filter(owner=user).values_list("card_id", flat=True))
+            lineup_ids = set()
+            for lu in Lineup.objects.filter(owner=user):
+                for slot in ["gk", "df1", "df2", "df3", "df4", "df5", "md1", "md2", "md3", "md4", "md5", "at1", "at2", "at3", "at4", "sub1", "sub2", "sub3"]:
+                    cid = getattr(lu, f"{slot}_id", None)
+                    if cid:
+                        lineup_ids.add(cid)
+            protected_ids = fav_ids | lineup_ids
+
+            cards = list(
+                UserCard.objects.filter(owner=user)
+                .exclude(id__in=protected_ids)
+                .select_related("template")
+                .order_by("template__ovr")
+            )
+            requirements = list(sbc_obj.requirements.all())
+            return sbc_obj, "OK", user, cards, requirements, protected_ids
+
+        try:
+            int(sbc_id)
+        except ValueError:
+            return await interaction.followup.send("Invalid SBC selected.", ephemeral=True)
+
+        sbc, status, user, inventory, requirements, _ = await load_sbc_context()
+        if status == "INACTIVE":
+            return await interaction.followup.send("❌ This SBC is no longer active or its Event has ended.", ephemeral=True)
+        if status.startswith("LIMIT:"):
+            cap = status.split(":", 1)[1]
+            return await interaction.followup.send(f"❌ You have reached the maximum completions (**{cap}x**) for **{sbc.name}**.", ephemeral=True)
+        if status.startswith("COOLDOWN:"):
+            rem_ts = status.split(":", 1)[1]
+            return await interaction.followup.send(f"⏳ **{sbc.name}** is on cooldown! Try again <t:{rem_ts}:R>.", ephemeral=True)
 
         if not requirements:
             return await interaction.followup.send("This SBC has no requirements configured.", ephemeral=True)
 
-        # Check if user has enough cards to fulfill
-        # We'll do a greedy matching
+        # Greedy verification consuming matched cards per requirement accurately
         available_cards = list(inventory)
         fulfilled = True
         missing_text = ""
         valid_card_ids = set()
 
         for req in requirements:
-            matched = []
-            for card in available_cards:
+            all_matching = [c for c in inventory if meets_requirement(c, req)]
+            for c in all_matching:
+                valid_card_ids.add(c.card_id)
+
+            consumed = []
+            for card in list(available_cards):
+                if len(consumed) >= req.quantity:
+                    break
                 if meets_requirement(card, req):
-                    matched.append(card)
-                    valid_card_ids.add(card.card_id)
-            
-            if len(matched) < req.quantity:
+                    consumed.append(card)
+                    available_cards.remove(card)
+
+            if len(consumed) < req.quantity:
                 fulfilled = False
-                missing_text += f"❌ You need {req.quantity}x {req}. You only have {len(matched)} valid cards.\n"
+                missing_text += f"❌ You need {req.quantity}x {req}. You only have {len(consumed)} eligible unlocked cards.\n"
             else:
                 missing_text += f"✅ You have enough for {req.quantity}x {req}.\n"
 
+        end_dt = sbc.event.end_date if (sbc.event_id and sbc.event.end_date) else sbc.end_date
+        desc = sbc.description or "Complete the requirements to earn the reward!"
+        if sbc.event_id:
+            desc += f"\n🎉 **Event:** {sbc.event.name}"
+        if end_dt:
+            desc += f"\n⏰ **Ends:** <t:{int(end_dt.timestamp())}:R>"
+        desc += "\n*(❤️ Locked/Favourited cards and squad lineup cards are protected.)*"
+
         embed = discord.Embed(
             title=f"SBC: {sbc.name}",
-            description=sbc.description or "Complete the requirements to earn the reward!",
+            description=desc,
             color=discord.Color.blue()
         )
         
@@ -258,13 +342,17 @@ class SBCCog(commands.Cog, name="Squad Building Challenges"):
             self._autofill_locks.add(interaction_autofill.user.id)
             try:
                 await interaction_autofill.response.defer(ephemeral=True)
-                # Greedy auto-fill: lowest OVR first
+                # Greedy auto-fill: lowest OVR non-refractor first
                 to_submit = []
-                avail = list(inventory)
+                avail = sorted(
+                    inventory,
+                    key=lambda c: (0 if getattr(c, "refractor", "NONE") == "NONE" else 1, c.template.ovr or 0),
+                )
                 for req in requirements:
                     needed = req.quantity
                     for card in list(avail):
-                        if needed <= 0: break
+                        if needed <= 0:
+                            break
                         if meets_requirement(card, req):
                             to_submit.append(card.card_id)
                             avail.remove(card)
@@ -291,75 +379,115 @@ class SBCCog(commands.Cog, name="Squad Building Challenges"):
         selected_ids = session["selected_cards"]
 
         def validate_and_execute():
-            sbc = SBC.objects.select_related("reward_card", "reward_pack").get(id=sbc_id)
-            user = DiscordUser.objects.get(discord_id=interaction.user.id)
-            cards = list(UserCard.objects.filter(owner=user, card_id__in=selected_ids).select_related("template"))
-            requirements = list(sbc.requirements.select_related("specific_template").all())
+            from django.db import transaction
+            from django.utils import timezone
+            from core.models import FavouriteCard, Lineup, UserPack, UserSBCCompletion
 
-            # Validate that the selected cards actually fulfill all requirements perfectly
-            avail = list(cards)
-            for req in requirements:
-                needed = req.quantity
-                for card in list(avail):
-                    if needed <= 0: break
-                    if meets_requirement(card, req):
-                        avail.remove(card)
-                        needed -= 1
-                if needed > 0:
-                    return False, f"Your selected cards do not fulfill the requirement: {req}", None
+            now = timezone.now()
+            with transaction.atomic():
+                sbc = (
+                    get_active_sbcs_queryset(now)
+                    .select_for_update()
+                    .select_related("event", "reward_card", "reward_pack")
+                    .filter(id=sbc_id)
+                    .first()
+                )
+                if not sbc:
+                    return False, "This SBC has ended or is no longer active.", None, ""
 
-            # Ensure we didn't submit too many or too few
-            if len(cards) != sum(r.quantity for r in requirements):
-                return False, "You selected an incorrect number of cards.", None
+                user = DiscordUser.objects.select_for_update().get(discord_id=interaction.user.id)
 
-            # Execute — delete submitted cards
-            for c in cards:
-                c.delete()
+                if sbc.max_completions_per_user > 0:
+                    if UserSBCCompletion.objects.filter(user=user, sbc=sbc).count() >= sbc.max_completions_per_user:
+                        return False, f"You have reached the completion limit ({sbc.max_completions_per_user}x) for this SBC.", None, ""
 
-            # Create reward card if configured
-            reward_card = None
-            if sbc.reward_card_id:
-                reward_card = UserCard.objects.create(owner=user, template=sbc.reward_card)
+                if sbc.cooldown_hours and sbc.cooldown_hours > 0:
+                    last_comp = UserSBCCompletion.objects.filter(user=user, sbc=sbc).order_by("-completed_at").first()
+                    if last_comp and (now - last_comp.completed_at).total_seconds() < sbc.cooldown_hours * 3600:
+                        return False, "This SBC is currently on cooldown.", None, ""
 
-            return True, sbc, reward_card
+                fav_ids = set(FavouriteCard.objects.filter(owner=user).values_list("card_id", flat=True))
+                lineup_ids = set()
+                for lu in Lineup.objects.filter(owner=user):
+                    for slot in ["gk", "df1", "df2", "df3", "df4", "df5", "md1", "md2", "md3", "md4", "md5", "at1", "at2", "at3", "at4", "sub1", "sub2", "sub3"]:
+                        cid = getattr(lu, f"{slot}_id", None)
+                        if cid:
+                            lineup_ids.add(cid)
+
+                cards = list(
+                    UserCard.objects.select_for_update()
+                    .filter(owner=user, card_id__in=selected_ids)
+                    .select_related("template")
+                )
+                for c in cards:
+                    if c.id in fav_ids:
+                        return False, f"**{c.template.display_name}** is locked/favourited and cannot be sacrificed.", None, ""
+                    if c.id in lineup_ids:
+                        return False, f"**{c.template.display_name}** is in your squad lineup. Remove it first.", None, ""
+
+                requirements = list(sbc.requirements.select_related("specific_template").all())
+                if len(cards) != sum(r.quantity for r in requirements):
+                    return False, "You selected an incorrect number of cards (or one is no longer owned).", None, ""
+
+                avail = list(cards)
+                for req in requirements:
+                    needed = req.quantity
+                    for card in list(avail):
+                        if needed <= 0:
+                            break
+                        if meets_requirement(card, req):
+                            avail.remove(card)
+                            needed -= 1
+                    if needed > 0:
+                        return False, f"Your selected cards do not fulfill the requirement: {req}", None, ""
+
+                # Delete submitted cards atomically & update cards_collected
+                submitted_count = len(cards)
+                UserCard.objects.filter(id__in=[c.id for c in cards]).delete()
+
+                reward_card = None
+                added_cards = 0
+                if sbc.reward_card_id:
+                    reward_card = UserCard.objects.create(owner=user, template=sbc.reward_card)
+                    added_cards = 1
+
+                pack_reward_text = ""
+                if sbc.reward_pack_id:
+                    user_pack, _ = UserPack.objects.select_for_update().get_or_create(
+                        user=user, pack=sbc.reward_pack
+                    )
+                    user_pack.stash_count += max(1, sbc.reward_pack_count)
+                    user_pack.save(update_fields=["stash_count"])
+                    pack_label = "Player Pick(s)" if getattr(sbc.reward_pack, "is_player_pick", False) else "pack(s)"
+                    pack_reward_text = f"\n📦 **{max(1, sbc.reward_pack_count)}x {sbc.reward_pack.name}** {pack_label} added to your `/pack_wallet`!"
+
+                user.cards_collected = max(0, user.cards_collected - submitted_count + added_cards)
+                user.save(update_fields=["cards_collected"])
+
+                UserSBCCompletion.objects.create(user=user, sbc=sbc)
+                return True, sbc, reward_card, pack_reward_text
 
         if not interaction.response.is_done():
             await interaction.response.defer(ephemeral=True)
 
-        success, result, reward_card = await sync_to_async(validate_and_execute)()
+        success, result, reward_card, pack_reward_text = await sync_to_async(validate_and_execute)()
         if not success:
             await interaction.followup.send(f"❌ SBC Failed: {result}", ephemeral=True)
             return
 
-        sbc = result
         user = await DiscordUser.objects.aget(discord_id=interaction.user.id)
-        
         await update_objective_progress(user, "finish_sbc")
-
-        # Handle pack reward if configured
-        pack_reward_text = ""
-        if sbc.reward_pack_id:
-            from core.models import UserPack
-            user_db = await DiscordUser.objects.aget(discord_id=interaction.user.id)
-            user_pack, _ = await UserPack.objects.aget_or_create(
-                user=user_db, pack_id=sbc_obj.reward_pack_id
-            )
-            user_pack.stash_count += sbc_obj.reward_pack_count
-            await user_pack.asave()
-            pack_name = sbc_obj.reward_pack.name
-            pack_reward_text = f"\n📦 **{sbc_obj.reward_pack_count}x {pack_name}** added to your pack wallet!"
 
         ACTIVE_SBC_SESSIONS.pop(interaction.user.id, None)
 
-        # Build completion message
         parts = ["🎉 **SBC Completed!** You submitted your cards"]
         if reward_card:
-            parts.append(f" and received **{reward_card.template.name} ({reward_card.template.ovr})**!")
+            parts.append(f" and received **{reward_card.template.display_name} ({reward_card.template.ovr})**!")
         else:
             parts.append("!")
         if pack_reward_text:
             parts.append(pack_reward_text)
-        parts.append("\nCheck your inventory.")
+        parts.append("\nCheck your inventory or `/pack_wallet`.")
 
         await interaction.followup.send("".join(parts), ephemeral=True)
 

@@ -65,7 +65,8 @@ async def template_autocomplete(
     choices = []
     for t in templates:
         prem_badge = " ⭐[PREMIUM]" if t.card_type == "PREMIUM" else ""
-        label = f"{t.display_name} ({t.ovr} OVR, {t.rarity}){prem_badge}"[:100]
+        unob_badge = " 🚫[UNOB]" if getattr(t, "is_unobtainable", False) else ""
+        label = f"{t.display_name} ({t.ovr} OVR, {t.rarity}){prem_badge}{unob_badge}"[:100]
         val = f"{t.name}|{t.event_name}" if t.event_name else t.name
         choices.append(app_commands.Choice(name=label, value=val))
     return choices
@@ -150,163 +151,261 @@ def get_fallback_rarities(rolled_rarity):
     except Exception:
         return [rolled_rarity]
 
-    levels = ["III", "II", "I"]
-    fallback_sequence = [rolled_rarity]
-    for lvl in levels:
-        candidate = f"{base_category} {lvl}"
-        if candidate not in fallback_sequence:
-            fallback_sequence.append(candidate)
-    return fallback_sequence
+    # Step downward/nearest instead of jumping upward from I -> III
+    order_map = {
+        "I": ["I", "II", "III"],
+        "II": ["II", "I", "III"],
+        "III": ["III", "II", "I"],
+    }
+    return [f"{base_category} {lvl}" for lvl in order_map[level]]
 
 
-def pick_random_card(category, card_type_filter=None, event_name_filter=None, min_ovr_filter=None, max_ovr_filter=None, strict=False):
+def _parse_event_names(event_name_filter) -> list[str]:
+    """Parses a single event name, comma-separated string, or iterable into a cleaned list."""
+    if not event_name_filter:
+        return []
+    if isinstance(event_name_filter, (list, tuple, set)):
+        out = []
+        for item in event_name_filter:
+            if item:
+                out.extend(p.strip() for p in str(item).split(",") if p.strip())
+        return out
+    return [p.strip() for p in str(event_name_filter).split(",") if p.strip()]
+
+
+def base_pool_queryset(allow_premium: bool = False, allow_unobtainable: bool = False):
+    """
+    Central safe CardTemplate pool for ALL random spawns, packs, picks, and fallbacks.
+    Guarantees PREMIUM cards (by card_type, rarity, OR premium_type), CUSTOM cards,
+    and Out-of-Packs (is_unobtainable) cards can NEVER leak into regular pools even at 96-99 OVR caps.
+    """
+    from django.db.models import Q
+    qs = CardTemplate.objects.all()
+    if not allow_premium:
+        qs = qs.exclude(
+            Q(card_type="PREMIUM")
+            | Q(rarity__iexact="Premium")
+            | Q(rarity__iexact="Custom")
+            | Q(event_name__iexact="Custom")
+            | (Q(premium_type__isnull=False) & ~Q(premium_type=""))
+        )
+    if not allow_unobtainable:
+        qs = qs.filter(is_unobtainable=False)
+    return qs
+
+
+def retire_expired_events() -> int:
+    """Marks cards of ended GameEvents (with auto_retire_cards_on_end=True) Out of Packs & deactivates expired event SBCs."""
+    from django.utils import timezone
+    from .models import GameEvent
+    now = timezone.now()
+    ended_events = list(GameEvent.objects.filter(is_active=True, end_date__lt=now))
+    retired_cards = 0
+    for ev in ended_events:
+        if ev.auto_retire_cards_on_end:
+            retired_cards += CardTemplate.objects.filter(
+                event_name__iexact=ev.name, is_unobtainable=False
+            ).update(is_unobtainable=True)
+        ev.is_active = False
+        ev.save(update_fields=["is_active"])
+        ev.sbcs.filter(is_active=True).update(is_active=False)
+    return retired_cards
+
+
+def pick_random_card(
+    category,
+    card_type_filter=None,
+    event_name_filter=None,
+    min_ovr_filter=None,
+    max_ovr_filter=None,
+    strict=False,
+    allow_unobtainable=False,
+    exclude_ids=None,
+):
     """
     Pick a random card based on the current drop rate configuration.
-
-    Optional filters:
-      - event_name_filter: restrict to a specific event_name on CardTemplate
-      - min_ovr_filter: minimum OVR (inclusive)
-      - max_ovr_filter: maximum OVR (inclusive)
+    Strictly excludes PREMIUM cards (unless explicitly requested) and is_unobtainable cards
+    (unless allow_unobtainable=True, e.g. for already-stashed old event packs).
     """
     mode, weights = get_drop_config(category)
 
+    # Normalize ICON_EVENT shorthand
+    if card_type_filter == "ICON_EVENT":
+        card_type_filter = ["ICON", "EVENT"]
+    elif card_type_filter == "ANY":
+        card_type_filter = None
+
+    allow_premium = (
+        card_type_filter == "PREMIUM"
+        or (isinstance(card_type_filter, list) and "PREMIUM" in card_type_filter)
+    )
+
+    safe_base = base_pool_queryset(
+        allow_premium=allow_premium, allow_unobtainable=allow_unobtainable
+    )
+    if exclude_ids:
+        safe_base = safe_base.exclude(id__in=exclude_ids)
+
+    event_names = _parse_event_names(event_name_filter)
+
     def _apply_extra_filters(qs):
-        """Apply the caller-supplied event/OVR filters to a queryset."""
-        if event_name_filter:
-            qs = qs.filter(event_name__iexact=event_name_filter)
+        from django.db.models import Q
+        if event_names:
+            ev_q = Q()
+            for ev in event_names:
+                ev_q |= Q(event_name__iexact=ev)
+            qs = qs.filter(ev_q)
         if min_ovr_filter is not None:
             qs = qs.filter(ovr__gte=min_ovr_filter)
         if max_ovr_filter is not None:
             qs = qs.filter(ovr__lte=max_ovr_filter)
         return qs
 
-    # 1. Choose card type (BASE, ICON, EVENT)
+    allowed_types = None
     if card_type_filter:
         if isinstance(card_type_filter, list):
-            # If multiple types allowed, we still use the default weighted distribution
-            # but filtered for the allowed types.
+            allowed_types = list(card_type_filter)
             possible = ["BASE", "ICON", "EVENT"]
             all_weights = [90, 7, 3]
-            
-            filtered_types = []
-            filtered_weights = []
-            for t, w in zip(possible, all_weights):
-                if t in card_type_filter:
-                    filtered_types.append(t)
-                    filtered_weights.append(w)
-            
-            if not filtered_types:
-                chosen_type = random.choice(card_type_filter)
-            else:
-                chosen_type = random.choices(filtered_types, weights=filtered_weights, k=1)[0]
+            filtered_types = [t for t in possible if t in allowed_types]
+            filtered_weights = [w for t, w in zip(possible, all_weights) if t in allowed_types]
+            chosen_type = (
+                random.choices(filtered_types, weights=filtered_weights, k=1)[0]
+                if filtered_types
+                else random.choice(allowed_types)
+            )
         else:
+            allowed_types = [card_type_filter]
             chosen_type = card_type_filter
     else:
-        # If an event_name_filter is supplied, don't restrict card_type —
-        # let the event_name alone narrow results (cards may be any type).
-        if event_name_filter:
+        if event_names:
             chosen_type = None
         else:
             chosen_type = random.choices(["BASE", "ICON", "EVENT"], weights=[90, 7, 3], k=1)[0]
 
-    # 2. Pick card based on mode
-    spawnable_rarities = list(settings.rarity_weights.keys())
+    def _pick_from_qs(qs):
+        if not qs or not qs.exists():
+            return None
+        random_card = qs.order_by("?").first()
+        if not random_card:
+            return None
+        similar_cards = qs.filter(
+            rarity=random_card.rarity,
+            ovr=random_card.ovr,
+            card_type=random_card.card_type,
+        )
+        return similar_cards.annotate(num_owned=models.Count("usercard")).order_by("num_owned", "?").first()
+
+    # Build the exact eligible candidate pool first so rarity/OVR weights are ALWAYS
+    # applied over the actual matching cards (prevents 96-OVR/high-rarity event cards
+    # from ever getting unweighted uniform fallback probability!).
+    extra_base = _apply_extra_filters(safe_base)
+    if chosen_type and extra_base.filter(card_type=chosen_type).exists():
+        candidate_pool = extra_base.filter(card_type=chosen_type)
+    elif allowed_types and extra_base.filter(card_type__in=allowed_types).exists():
+        candidate_pool = extra_base.filter(card_type__in=allowed_types)
+    elif not allowed_types and extra_base.exists():
+        candidate_pool = extra_base
+    elif not strict and not event_names and min_ovr_filter is None and max_ovr_filter is None:
+        if allowed_types and safe_base.filter(card_type__in=allowed_types).exists():
+            candidate_pool = safe_base.filter(card_type__in=allowed_types)
+        else:
+            candidate_pool = safe_base
+    else:
+        return None
+
+    if not candidate_pool.exists():
+        return None
+
+    def _roll_by_rarity_weights(pool, weight_map: dict):
+        """Rolls strictly over rarities present in `pool` using true rarity weights."""
+        present = list(pool.values_list("rarity", flat=True).distinct())
+        if not present:
+            return None
+        valid_r = []
+        valid_w = []
+        for r in present:
+            if not allow_premium and (r or "").lower() in ("premium", "custom"):
+                continue
+            w = weight_map.get(r)
+            if w is None or w <= 0:
+                w = settings.rarity_weights.get(r, 0.0001)
+            valid_r.append(r)
+            valid_w.append(float(max(w, 1e-6)))
+        if not valid_r:
+            return None
+        rolled = random.choices(valid_r, weights=valid_w, k=1)[0]
+        return pool.filter(rarity=rolled)
 
     if mode == "RARITY":
-        rarity = random.choices(list(weights.keys()), weights=list(weights.values()), k=1)[
-            0
-        ]
-        
-        fallback_rarities = get_fallback_rarities(rarity)
-        qs = None
-        for r_candidate in fallback_rarities:
-            candidate_qs = CardTemplate.objects.filter(
-                rarity=r_candidate
-            ).filter(rarity__in=spawnable_rarities)
-            if chosen_type:
-                candidate_qs = candidate_qs.filter(card_type=chosen_type)
-            else:
-                candidate_qs = candidate_qs.exclude(card_type="PREMIUM")
-            candidate_qs = _apply_extra_filters(candidate_qs)
-            if candidate_qs.exists():
-                qs = candidate_qs
-                break
-                
-        if not qs and not strict:
-            # First fallback: keep chosen_type but ignore rarity
-            fallback_qs = CardTemplate.objects.all()
-            if chosen_type:
-                fallback_qs = fallback_qs.filter(card_type=chosen_type)
-            else:
-                fallback_qs = fallback_qs.exclude(card_type="PREMIUM")
-            fallback_qs = _apply_extra_filters(fallback_qs)
-            if fallback_qs.exists():
-                qs = fallback_qs
-            else:
-                # Second fallback: ignore card type filter but keep extra filters
-                last_resort_qs = CardTemplate.objects.exclude(card_type="PREMIUM")
-                last_resort_qs = _apply_extra_filters(last_resort_qs)
-                if last_resort_qs.exists():
-                    qs = last_resort_qs
-                else:
-                    # Absolute last resort: non-premium cards
-                    qs = CardTemplate.objects.exclude(card_type="PREMIUM")
-                    
-        if not qs:
-            return None
-        random_card = qs.order_by("?").first()
-        if random_card:
-            similar_cards = qs.filter(
-                rarity=random_card.rarity,
-                ovr=random_card.ovr,
-                card_type=random_card.card_type
-            )
-            return similar_cards.annotate(num_owned=models.Count('usercard')).order_by('num_owned', '?').first()
-        return None
+        if strict:
+            rarity = random.choices(list(weights.keys()), weights=list(weights.values()), k=1)[0]
+            qs = candidate_pool.filter(rarity=rarity)
+            return _pick_from_qs(qs)
+        qs = _roll_by_rarity_weights(candidate_pool, weights)
+        return _pick_from_qs(qs)
     else:
         # mode == 'OVR'
-        chosen_range = random.choices(weights, weights=[w[2] for w in weights], k=1)[0]
-        min_ovr, max_ovr = chosen_range[0], chosen_range[1]
-        qs = CardTemplate.objects.filter(
-            ovr__gte=min_ovr,
-            ovr__lte=max_ovr,
+        if strict:
+            chosen_range = random.choices(weights, weights=[w[2] for w in weights], k=1)[0]
+            qs = candidate_pool.filter(ovr__gte=chosen_range[0], ovr__lte=chosen_range[1])
+            return _pick_from_qs(qs)
+
+        # Evaluate only OVR buckets that actually contain eligible cards in candidate_pool
+        non_empty_buckets = []
+        bucket_weights = []
+        for lo, hi, w in weights:
+            if w > 0 and candidate_pool.filter(ovr__gte=lo, ovr__lte=hi).exists():
+                non_empty_buckets.append((lo, hi))
+                bucket_weights.append(float(w))
+
+        if non_empty_buckets:
+            chosen_lo, chosen_hi = random.choices(non_empty_buckets, weights=bucket_weights, k=1)[0]
+            bucket_qs = candidate_pool.filter(ovr__gte=chosen_lo, ovr__lte=chosen_hi)
+            # Inside an OVR bucket, still respect rarity hierarchy if multiple rarities coexist
+            qs = _roll_by_rarity_weights(bucket_qs, settings.rarity_weights) or bucket_qs
+            return _pick_from_qs(qs)
+
+        # Fallback if pool OVRs fall outside all RateConfig buckets: STILL rarity-weighted!
+        qs = _roll_by_rarity_weights(candidate_pool, settings.rarity_weights)
+        return _pick_from_qs(qs)
+
+
+def pick_random_cards(
+    category,
+    count: int = 3,
+    card_type_filter=None,
+    event_name_filter=None,
+    min_ovr_filter=None,
+    max_ovr_filter=None,
+    allow_unobtainable: bool = False,
+):
+    """Roll `count` distinct eligible CardTemplates for a Player Pick (gracefully falls back if pool < count)."""
+    picked = []
+    seen_ids = []
+    for _ in range(count):
+        c = pick_random_card(
+            category,
+            card_type_filter=card_type_filter,
+            event_name_filter=event_name_filter,
+            min_ovr_filter=min_ovr_filter,
+            max_ovr_filter=max_ovr_filter,
+            allow_unobtainable=allow_unobtainable,
+            exclude_ids=seen_ids,
         )
-        if chosen_type:
-            qs = qs.filter(card_type=chosen_type)
-        else:
-            qs = qs.exclude(card_type="PREMIUM")
-        qs = _apply_extra_filters(qs)
-        if not qs.exists() and not strict:
-            # First fallback: keep chosen_type but ignore OVR range
-            fallback_qs = CardTemplate.objects.all()
-            if chosen_type:
-                fallback_qs = fallback_qs.filter(card_type=chosen_type)
-            else:
-                fallback_qs = fallback_qs.exclude(card_type="PREMIUM")
-            fallback_qs = _apply_extra_filters(fallback_qs)
-            if fallback_qs.exists():
-                qs = fallback_qs
-            else:
-                # Second fallback: ignore card type but keep extra filters
-                last_resort_qs = CardTemplate.objects.all()
-                last_resort_qs = _apply_extra_filters(last_resort_qs)
-                if last_resort_qs.exists():
-                    qs = last_resort_qs
-                else:
-                    # Absolute last resort: any card template at all!
-                    qs = CardTemplate.objects.all()
-                    
-        if not qs.exists():
-            return None
-        random_card = qs.order_by("?").first()
-        if random_card:
-            similar_cards = qs.filter(
-                rarity=random_card.rarity,
-                ovr=random_card.ovr,
-                card_type=random_card.card_type
+        if not c:
+            c = pick_random_card(
+                category,
+                card_type_filter=card_type_filter,
+                event_name_filter=event_name_filter,
+                min_ovr_filter=min_ovr_filter,
+                max_ovr_filter=max_ovr_filter,
+                allow_unobtainable=allow_unobtainable,
             )
-            return similar_cards.annotate(num_owned=models.Count('usercard')).order_by('num_owned', '?').first()
-        return None
+        if c:
+            picked.append(c)
+            seen_ids.append(c.id)
+    return picked
 
 
 def get_random_rarity():
@@ -317,31 +416,26 @@ def get_random_rarity():
 
 
 def get_random_card_by_rarity(rarity):
-    """Deprecated: Use pick_random_card instead. Kept for minimal compatibility."""
+    """Deprecated: Use pick_random_card instead. Strictly excludes Premium & Unobtainable cards."""
+    safe_base = base_pool_queryset(allow_premium=False, allow_unobtainable=False)
     chosen_type = random.choices(["BASE", "ICON", "EVENT"], weights=[90, 7, 3], k=1)[0]
-    
+
     fallback_rarities = get_fallback_rarities(rarity)
     cards = None
     for r_candidate in fallback_rarities:
-        candidate_qs = CardTemplate.objects.filter(card_type=chosen_type, rarity=r_candidate)
+        candidate_qs = safe_base.filter(card_type=chosen_type, rarity=r_candidate)
         if candidate_qs.exists():
             cards = candidate_qs
             break
-            
+
     if not cards:
-        # First fallback: keep chosen_type but ignore rarity
-        fallback_qs = CardTemplate.objects.filter(card_type=chosen_type)
+        fallback_qs = safe_base.filter(card_type=chosen_type)
         if fallback_qs.exists():
             cards = fallback_qs
         else:
-            # Last resort: any BASE card
-            last_resort_qs = CardTemplate.objects.filter(card_type="BASE")
-            if last_resort_qs.exists():
-                cards = last_resort_qs
-            else:
-                # Absolute last resort: any card template at all!
-                cards = CardTemplate.objects.all()
-                
+            last_resort_qs = safe_base.filter(card_type="BASE")
+            cards = last_resort_qs if last_resort_qs.exists() else safe_base
+
     return cards.order_by("?").first()
 
 
@@ -598,7 +692,8 @@ def generate_logo_image(logo):
         # Synergy info card
         draw.rectangle([25, 390, width - 25, 520], fill=(25, 30, 38), outline=color)
         draw.text((45, 405), "CLUB SYNERGY BONUSES", fill=color, font=font_sub)
-        draw.text((45, 440), f"Boost: +{logo.boost_val}% {logo.boost_type}", fill=(100, 255, 100), font=font_body)
+        val_unit = "" if logo.boost_type == "FLAT" else "%"
+        draw.text((45, 440), f"Boost: +{logo.boost_val}{val_unit} {logo.boost_type}", fill=(100, 255, 100), font=font_body)
         pref_t = getattr(logo, "preferred_tactic", "ALL")
         draw.text((45, 470), f"Preferred Tactic: {pref_t}", fill=(200, 200, 200), font=font_body)
 
@@ -608,6 +703,156 @@ def generate_logo_image(logo):
     img.save(buffer, format="PNG", optimize=True)
     buffer.seek(0)
     return buffer
+
+
+def _load_safe_font(size: int):
+    for font_name in ("arial.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(font_name, size)
+        except (OSError, IOError):
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def generate_player_pick_gif(cards_with_refractors: list[tuple], title: str = "PLAYER PICK") -> io.BytesIO:
+    """
+    Generate an animated GIF revealing 3 or 4 cards side-by-side:
+    pulsing mystery backs -> staggered horizontal flip -> rarity walkout flash -> final showcase.
+    """
+    n = max(1, min(len(cards_with_refractors), 4))
+    card_w, card_h = (210, 315) if n <= 3 else (180, 270)
+    gap = 24
+    pad_x = 32
+    top_bar = 66
+    bottom_bar = 54
+    canvas_w = pad_x * 2 + n * card_w + (n - 1) * gap
+    canvas_h = top_bar + card_h + bottom_bar
+
+    font_title = _load_safe_font(26)
+    font_badge = _load_safe_font(18)
+    font_sub = _load_safe_font(15)
+
+    # Render front faces once
+    fronts = []
+    ovrs = []
+    for tmpl, ref in cards_with_refractors[:n]:
+        buf = generate_card_image(tmpl, refractor=ref or "NONE")
+        face = Image.open(buf).convert("RGBA").resize((card_w, card_h), Image.Resampling.LANCZOS)
+        fronts.append(face)
+        ovrs.append(getattr(tmpl, "ovr", 0) or 0)
+
+    best_idx = ovrs.index(max(ovrs)) if ovrs else 0
+
+    def _make_card_back(pulse: float) -> Image.Image:
+        b = Image.new("RGBA", (card_w, card_h), (18, 22, 34, 255))
+        d = ImageDraw.Draw(b)
+        gold_val = int(175 + 75 * pulse)
+        border_col = (gold_val, int(gold_val * 0.82), 55, 255)
+        d.rectangle([2, 2, card_w - 3, card_h - 3], outline=border_col, width=4)
+        d.rectangle([12, 12, card_w - 13, card_h - 13], outline=(70, 82, 110, 255), width=2)
+        cx, cy = card_w // 2, card_h // 2
+        d.ellipse([cx - 34, cy - 34, cx + 34, cy + 34], fill=(28, 36, 56, 255), outline=border_col, width=3)
+        d.text((cx - 10, cy - 16), "?", fill=border_col, font=font_title)
+        d.text((cx - 48, card_h - 46), "MATCHDEX", fill=(180, 190, 215, 255), font=font_sub)
+        return b
+
+    def _make_backdrop(flash_slot: int | None = None, flash_alpha: float = 0.0) -> Image.Image:
+        bg = Image.new("RGBA", (canvas_w, canvas_h), (11, 14, 23, 255))
+        d = ImageDraw.Draw(bg)
+        # Subtle stadium spotlight bands
+        d.rectangle([0, 0, canvas_w, top_bar - 6], fill=(17, 22, 36, 255))
+        d.line([(0, top_bar - 6), (canvas_w, top_bar - 6)], fill=(215, 175, 55, 255), width=2)
+        d.text((pad_x, 18), f"✨ {title.upper()}", fill=(255, 215, 90, 255), font=font_title)
+        if flash_slot is not None and flash_alpha > 0:
+            x0 = pad_x + flash_slot * (card_w + gap)
+            glow = int(255 * flash_alpha)
+            d.rectangle(
+                [x0 - 8, top_bar - 8, x0 + card_w + 8, top_bar + card_h + 8],
+                outline=(255, 225, 110, glow),
+                width=6,
+            )
+        return bg
+
+    frames = []
+    durations = []
+
+    # Stage 1: Mystery pulse (4 frames)
+    for step in range(4):
+        pulse = 0.5 + 0.5 * (1 if step % 2 == 0 else -1)
+        frame = _make_backdrop()
+        back = _make_card_back(pulse)
+        d = ImageDraw.Draw(frame)
+        for i in range(n):
+            x = pad_x + i * (card_w + gap)
+            frame.paste(back, (x, top_bar), back)
+            d.text((x + card_w // 2 - 22, top_bar + card_h + 14), f"PICK #{i+1}", fill=(160, 170, 195, 255), font=font_sub)
+        frames.append(frame.convert("P", palette=Image.ADAPTIVE, colors=256))
+        durations.append(160)
+
+    # Stage 2: Sequential horizontal flip reveal (Slot 0 -> n-1)
+    revealed = [False] * n
+    static_back = _make_card_back(0.6)
+    flip_scales = [0.65, 0.20, 0.25, 0.70, 1.0]
+    for slot in range(n):
+        for s_idx, scale in enumerate(flip_scales):
+            is_front = s_idx >= 2
+            is_flash = (slot == best_idx and s_idx in (3, 4))
+            frame = _make_backdrop(flash_slot=best_idx if is_flash else None, flash_alpha=0.9 if s_idx == 3 else 0.5)
+            d = ImageDraw.Draw(frame)
+            for i in range(n):
+                x = pad_x + i * (card_w + gap)
+                if revealed[i]:
+                    frame.paste(fronts[i], (x, top_bar), fronts[i])
+                elif i == slot:
+                    src = fronts[i] if is_front else static_back
+                    w_scaled = max(12, int(card_w * scale))
+                    resized = src.resize((w_scaled, card_h), Image.Resampling.BILINEAR)
+                    offset = (card_w - w_scaled) // 2
+                    frame.paste(resized, (x + offset, top_bar), resized)
+                else:
+                    frame.paste(static_back, (x, top_bar), static_back)
+
+                if revealed[i] or (i == slot and is_front):
+                    tmpl, ref = cards_with_refractors[i]
+                    tag = f"#{i+1} • {tmpl.ovr} {tmpl.position}"
+                    col = (255, 220, 95, 255) if i == best_idx else (235, 240, 255, 255)
+                    d.text((x + 6, top_bar + card_h + 12), tag[:24], fill=col, font=font_badge)
+                else:
+                    d.text((x + card_w // 2 - 22, top_bar + card_h + 14), f"PICK #{i+1}", fill=(140, 150, 175, 255), font=font_sub)
+
+            frames.append(frame.convert("P", palette=Image.ADAPTIVE, colors=256))
+            durations.append(75 if s_idx < 4 else 220)
+        revealed[slot] = True
+
+    # Final hold frame (stays on revealed pick board with loop=1)
+    final_frame = _make_backdrop(flash_slot=best_idx, flash_alpha=0.85)
+    d = ImageDraw.Draw(final_frame)
+    for i in range(n):
+        x = pad_x + i * (card_w + gap)
+        final_frame.paste(fronts[i], (x, top_bar), fronts[i])
+        tmpl, ref = cards_with_refractors[i]
+        ref_txt = f" ✨" if ref and ref != "NONE" else ""
+        tag = f"#{i+1} • {tmpl.ovr} {tmpl.position}{ref_txt}"
+        col = (255, 220, 95, 255) if i == best_idx else (235, 240, 255, 255)
+        d.text((x + 6, top_bar + card_h + 12), tag[:24], fill=col, font=font_badge)
+    frames.append(final_frame.convert("P", palette=Image.ADAPTIVE, colors=256))
+    durations.append(3500)
+
+    out = io.BytesIO()
+    frames[0].save(
+        out,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=durations,
+        loop=1,
+        optimize=True,
+    )
+    out.seek(0)
+    return out
 
 
 async def catch_card(user_id, card_template):
@@ -758,8 +1003,15 @@ class CardListView(discord.ui.View):
                 if self.reverse: order = ["template__ovr", "caught_at"]
                 qs = qs.order_by(*order)
             elif self.sort_by == "rarity":
-                order = ["-template__rarity", "-template__ovr"]
-                if self.reverse: order = ["template__rarity", "template__ovr"]
+                from django.db.models import Case, When, IntegerField
+                rarity_order = [r[0] for r in CardTemplate.RARITIES]
+                rank_whens = [When(template__rarity=r_name, then=idx) for idx, r_name in enumerate(rarity_order)]
+                qs = qs.annotate(
+                    rarity_rank=Case(*rank_whens, default=0, output_field=IntegerField())
+                )
+                order = ["-rarity_rank", "-template__ovr"]
+                if self.reverse:
+                    order = ["rarity_rank", "template__ovr"]
                 qs = qs.order_by(*order)
             elif self.sort_by == "type":
                 order = ["-template__card_type", "-template__ovr"]
@@ -819,7 +1071,7 @@ class CardListView(discord.ui.View):
         # Row 0: Pagination Controls
         first_btn = discord.ui.Button(label="<<", style=discord.ButtonStyle.secondary, disabled=(self.page == 0), row=0)
         prev_btn = discord.ui.Button(label="...", style=discord.ButtonStyle.primary, disabled=(self.page == 0), row=0)
-        curr_page_btn = discord.ui.Button(label=str(self.page + 1), style=discord.ButtonStyle.primary, row=0)
+        curr_page_btn = discord.ui.Button(label=str(self.page + 1), style=discord.ButtonStyle.primary, disabled=True, row=0)
         next_page_val = self.page + 2 if self.page + 1 < total_pages else "-"
         next_page_btn = discord.ui.Button(label=str(next_page_val), style=discord.ButtonStyle.secondary, disabled=(next_page_val == "-"), row=0)
         last_btn = discord.ui.Button(label=">>", style=discord.ButtonStyle.secondary, disabled=(self.page + 1 >= total_pages), row=0)

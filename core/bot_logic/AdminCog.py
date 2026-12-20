@@ -39,6 +39,8 @@ class AdminCog(commands.Cog, name="Admin"):
     admin_group = app_commands.Group(
         name="admin",
         description="Owner and admin commands",
+        default_permissions=discord.Permissions(administrator=True),
+        guild_only=True,
     )
     spawn_group = app_commands.Group(
         name="spawn", description="Card spawning tools", parent=admin_group
@@ -64,6 +66,9 @@ class AdminCog(commands.Cog, name="Admin"):
     season_group = app_commands.Group(
         name="season", description="Manage Quick Sim seasons", parent=admin_group
     )
+    starpass_group = app_commands.Group(
+        name="starpass", description="Manage FC Star Pass seasons & XP", parent=admin_group
+    )
     server_group = app_commands.Group(
         name="server", description="Manage admin servers", parent=admin_group
     )
@@ -71,13 +76,36 @@ class AdminCog(commands.Cog, name="Admin"):
         name="packs", description="Manage user packs", parent=admin_group
     )
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Cog-level guard: protects EVERY /admin command and nested subgroup automatically."""
+        return await self.check_admin(interaction)
+
     async def check_admin(self, interaction: discord.Interaction) -> bool:
         if not await self.bot.is_admin(interaction.user):
-            await interaction.response.send_message(
-                "Only authorized admins can use this command.", ephemeral=True
-            )
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "❌ Only authorized bot admins can use this command.", ephemeral=True
+                )
             return False
         return True
+
+    async def check_root_owner(self, interaction: discord.Interaction) -> bool:
+        """Tier 0 guard: only Discord App Owner or .env ADMIN_IDS."""
+        if not await self.bot.is_root_owner(interaction.user):
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "🔒 Only Root Bot Owners (`.env ADMIN_IDS` / App Owner) can use this command.",
+                    ephemeral=True,
+                )
+            return False
+        return True
+
+    async def admin_template_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        if not await self.bot.is_admin(interaction.user):
+            return []
+        return await template_autocomplete(interaction, current)
 
     # ══════════════════════════════════════════════════════════
     #  /admin spawn — replaces legacy /admin_spawn + /admin_spawn_card
@@ -87,6 +115,8 @@ class AdminCog(commands.Cog, name="Admin"):
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         """Autocomplete for unique event names from CardTemplate."""
+        if not await self.bot.is_admin(interaction.user):
+            return []
         @sync_to_async
         def get_events():
             qs = CardTemplate.objects.values_list("event_name", flat=True).distinct()
@@ -109,6 +139,7 @@ class AdminCog(commands.Cog, name="Admin"):
         min_ovr="Minimum OVR for spawns (optional)",
         max_ovr="Maximum OVR for spawns (optional)",
         include_premium="Allow premium cards to spawn (default False)",
+        include_unobtainable="Allow Out-of-Packs (Unobtainable) cards to spawn (default False)",
         refractor="Force a refractor edition on spawned cards (optional)",
     )
     @app_commands.choices(refractor=[
@@ -127,6 +158,7 @@ class AdminCog(commands.Cog, name="Admin"):
         min_ovr: int | None = None,
         max_ovr: int | None = None,
         include_premium: bool = False,
+        include_unobtainable: bool = False,
         refractor: str = "NONE",
     ):
         if not await self.check_admin(interaction):
@@ -165,9 +197,12 @@ class AdminCog(commands.Cog, name="Admin"):
         for _ in range(count):
             @sync_to_async
             def _pick_card():
+                from django.db.models import Q
                 qs = CardTemplate.objects.all()
                 if not include_premium:
-                    qs = qs.exclude(card_type="PREMIUM")
+                    qs = qs.exclude(Q(card_type="PREMIUM") | Q(rarity__iexact="Premium"))
+                if not include_unobtainable:
+                    qs = qs.filter(is_unobtainable=False)
                 if min_ovr is not None:
                     qs = qs.filter(ovr__gte=min_ovr)
                 if max_ovr is not None:
@@ -210,7 +245,7 @@ class AdminCog(commands.Cog, name="Admin"):
         )
 
     @spawn_group.command(name="card", description="Spawn a specific named player card")
-    @app_commands.autocomplete(player_name=template_autocomplete)
+    @app_commands.autocomplete(player_name=admin_template_autocomplete)
     @app_commands.describe(
         player_name="The player to spawn",
         event="Specific event name (optional)",
@@ -304,6 +339,8 @@ class AdminCog(commands.Cog, name="Admin"):
     async def manager_name_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
+        if not await self.bot.is_admin(interaction.user):
+            return []
         from core.models import Manager
         @sync_to_async
         def get_managers():
@@ -321,6 +358,8 @@ class AdminCog(commands.Cog, name="Admin"):
     async def logo_name_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
+        if not await self.bot.is_admin(interaction.user):
+            return []
         from core.models import Logo
         @sync_to_async
         def get_logos():
@@ -564,7 +603,7 @@ class AdminCog(commands.Cog, name="Admin"):
     # ══════════════════════════════════════════════════════════
 
     @admin_group.command(name="give", description="Give a specific card to a user")
-    @app_commands.autocomplete(player_search=template_autocomplete)
+    @app_commands.autocomplete(player_search=admin_template_autocomplete)
     @app_commands.describe(
         user="User to give the card to",
         player_search="Card name, ID, or selection from autocomplete",
@@ -690,10 +729,13 @@ class AdminCog(commands.Cog, name="Admin"):
 
         @sync_to_async
         def bulk_give():
+            from django.db.models import Q
             qs = (
                 CardTemplate.objects.all()
                 if include_all
-                else CardTemplate.objects.exclude(card_type="PREMIUM")
+                else CardTemplate.objects.exclude(
+                    Q(card_type="PREMIUM") | Q(rarity__iexact="Premium") | Q(is_unobtainable=True)
+                )
             )
             cards = list(qs)
             created = 0
@@ -780,73 +822,6 @@ class AdminCog(commands.Cog, name="Admin"):
             "**Card Rarity Breakdown:**\n" + "\n".join(lines)
         )
 
-    @admin_group.command(
-        name="cooldown", description="Show spawn cooldown status for a guild"
-    )
-    async def admin_cooldown(
-        self, interaction: discord.Interaction, guild_id: str | None = None
-    ):
-        if not await self.check_admin(interaction):
-            return
-
-        target = int(guild_id) if guild_id else interaction.guild_id
-
-        spawner = self.bot.get_cog("Spawning")
-        if not spawner:
-            await interaction.response.send_message(
-                "Spawning system is offline.", ephemeral=True
-            )
-            return
-
-        import time as _time
-
-        last = spawner.last_spawn_time.get(target)
-        count = spawner.message_counts.get(target, 0)
-        threshold = spawner._get_threshold(target)
-
-        embed = discord.Embed(
-            title=f"Spawn Status for {target}", color=discord.Color.blue()
-        )
-        embed.add_field(name="Messages", value=f"{count} / {threshold}")
-        if last:
-            elapsed = int(_time.time() - last)
-            embed.add_field(name="Last Spawn", value=f"{elapsed}s ago")
-        else:
-            embed.add_field(name="Last Spawn", value="Never")
-
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @admin_group.command(name="guilds", description="Show guilds shared with a user")
-    async def admin_guilds(
-        self,
-        interaction: discord.Interaction,
-        user: discord.Member | None = None,
-        user_id: str | None = None,
-    ):
-        if not await self.check_admin(interaction):
-            return
-
-        target_id = user.id if user else int(user_id) if user_id else None
-        if not target_id:
-            await interaction.response.send_message(
-                "Provide a user or user_id.", ephemeral=True
-            )
-            return
-
-        shared = [
-            f"• {g.name} ({g.id})" for g in self.bot.guilds if g.get_member(target_id)
-        ]
-
-        msg = (
-            f"**Shared Guilds ({len(shared)}):**\n" + "\n".join(shared[:20])
-            if shared
-            else "No shared guilds found."
-        )
-        if len(shared) > 20:
-            msg += "\n…and more."
-
-        await interaction.response.send_message(msg, ephemeral=True)
-
     # ══════════════════════════════════════════════════════════
     #  /admin packs
     # ══════════════════════════════════════════════════════════
@@ -854,6 +829,8 @@ class AdminCog(commands.Cog, name="Admin"):
     async def pack_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
+        if not await self.bot.is_admin(interaction.user):
+            return []
         from core.models import Pack
         @sync_to_async
         def get_choices():
@@ -954,7 +931,8 @@ class AdminCog(commands.Cog, name="Admin"):
                 max_uses=max(1, max_uses),
             )
             return await interaction.response.send_message(
-                f"✅ Created promo code `{clean_code}` → **{points} points** (max uses: {max_uses})."
+                f"✅ Created promo code `{clean_code}` → **{points} points** (max uses: {max_uses}).",
+                ephemeral=True,
             )
 
         pack_obj = None
@@ -990,7 +968,8 @@ class AdminCog(commands.Cog, name="Admin"):
             desc = f"**{max(1, amount)}x Custom Pack** ({', '.join(filters)})"
 
         await interaction.response.send_message(
-            f"✅ Created promo code `{clean_code}` → {desc} (max uses: {max_uses})."
+            f"✅ Created promo code `{clean_code}` → {desc} (max uses: {max_uses}).",
+            ephemeral=True,
         )
 
     # ══════════════════════════════════════════════════════════
@@ -1153,7 +1132,7 @@ class AdminCog(commands.Cog, name="Admin"):
         await interaction.followup.send(f"✅ Transferred **{count}** cards from **{source_db.username}** to **{target_db.username}**.")
 
     @md_group.command(name="count", description="Count cards for a player or globally")
-    @app_commands.autocomplete(card_name=template_autocomplete)
+    @app_commands.autocomplete(card_name=admin_template_autocomplete)
     async def md_count(
         self, interaction: discord.Interaction, user: discord.Member | None = None, card_name: str | None = None
     ):
@@ -1209,7 +1188,7 @@ class AdminCog(commands.Cog, name="Admin"):
     async def md_access(
         self, interaction: discord.Interaction, user: discord.Member, action: str
     ):
-        if not await self.check_admin(interaction):
+        if not await self.check_root_owner(interaction):
             return
 
         if action == "revoke":
@@ -1218,9 +1197,9 @@ class AdminCog(commands.Cog, name="Admin"):
                     "You cannot revoke your own access.", ephemeral=True
                 )
                 return
-            if user.id in self.bot.admin_ids:
+            if await self.bot.is_root_owner(user) or user.id in self.bot.admin_ids:
                 await interaction.response.send_message(
-                    f"{user.mention} is an absolute admin (Owner / .env) and cannot be revoked here.",
+                    f"{user.mention} is an absolute admin (Owner / .env / config.yml) and cannot be revoked here.",
                     ephemeral=True,
                 )
                 return
@@ -1371,9 +1350,11 @@ class AdminCog(commands.Cog, name="Admin"):
         # 1. Reload Blacklist
         await self.bot.load_blacklist_cache()
         
-        # 2. Reload Config
+        # 2. Reload Config & refresh admin_ids
         from core.settings import read_settings
         read_settings()
+        if hasattr(self.bot, "refresh_admin_ids"):
+            self.bot.refresh_admin_ids()
         
         # 3. Clear Spawning Caches
         spawner = self.bot.get_cog("Spawning")
@@ -1429,9 +1410,11 @@ class AdminCog(commands.Cog, name="Admin"):
         
         from core.settings import read_settings
         read_settings()
+        if hasattr(self.bot, "refresh_admin_ids"):
+            self.bot.refresh_admin_ids()
         
         await interaction.response.send_message(
-            "✅ Configuration reloaded from `config.yml` successfully!", ephemeral=True
+            "✅ Configuration reloaded from `config.yml` and admin list refreshed!", ephemeral=True
         )
 
     @md_group.command(
@@ -1546,6 +1529,11 @@ class AdminCog(commands.Cog, name="Admin"):
     ):
         if not await self.check_admin(interaction):
             return
+        if await self.bot.is_admin(user):
+            return await interaction.response.send_message(
+                "❌ Cannot blacklist a bot admin or owner. Revoke their admin privileges first.",
+                ephemeral=True,
+            )
         await Blacklist.objects.aupdate_or_create(
             target_id=user.id, type="USER", defaults={"reason": reason}
         )
@@ -1787,9 +1775,9 @@ class AdminCog(commands.Cog, name="Admin"):
     #  /admin server
     # ══════════════════════════════════════════════════════════
 
-    @server_group.command(name="add", description="Add a server to the admin command list")
+    @server_group.command(name="add", description="Add a server to the admin command list (Root Owner only)")
     async def server_add(self, interaction: discord.Interaction, guild_id: str):
-        if not await self.check_admin(interaction):
+        if not await self.check_root_owner(interaction):
             return
 
         try:
@@ -1810,27 +1798,24 @@ class AdminCog(commands.Cog, name="Admin"):
             lines = content.split('\n')
             for i, line in enumerate(lines):
                 if line.strip().startswith("guild-ids:"):
-                    # Insert the new guild ID immediately after
                     lines.insert(i + 1, f"    - {gid}")
                     break
             path.write_text('\n'.join(lines), encoding="utf-8")
 
-        # 2. Update memory
+        # 2. Update memory & register admin_group on target guild
         settings.admin_guild_ids.append(gid)
-
-        # 3. Sync
         target_guild = discord.Object(id=gid)
-        
         try:
+            self.bot.tree.add_command(self.admin_group, guild=target_guild, override=True)
             await self.bot.tree.sync(guild=target_guild)
-            await interaction.followup.send(f"✅ Successfully added `{gid}` to admin list and synced commands!", ephemeral=True)
+            await interaction.followup.send(f"✅ Successfully added `{gid}` to dedicated admin servers and synced `/admin` commands!", ephemeral=True)
         except Exception as e:
             await interaction.followup.send(f"⚠️ Added `{gid}` to config, but failed to sync commands right now: {e}\n\n*Admin commands will be available in that server after the next bot restart.*", ephemeral=True)
 
 
-    @server_group.command(name="remove", description="Remove a server from the admin command list")
+    @server_group.command(name="remove", description="Remove a server from the admin command list (Root Owner only)")
     async def server_remove(self, interaction: discord.Interaction, guild_id: str):
-        if not await self.check_admin(interaction):
+        if not await self.check_root_owner(interaction):
             return
 
         try:
@@ -1843,30 +1828,34 @@ class AdminCog(commands.Cog, name="Admin"):
 
         await interaction.response.defer(ephemeral=True)
 
-        # 1. Update config.yml safely preserving comments
+        # 1. Update config.yml safely only within guild-ids section
         from pathlib import Path
         path = Path("config.yml")
         if path.exists():
             content = path.read_text(encoding="utf-8")
             lines = content.split('\n')
             new_lines = []
-            skip = False
+            in_guild_ids = False
             for line in lines:
-                # Basic check to remove the specific ID under guild-ids
-                if line.strip() == f"- {gid}":
+                stripped = line.strip()
+                if stripped.startswith("guild-ids:"):
+                    in_guild_ids = True
+                    new_lines.append(line)
+                    continue
+                if in_guild_ids and stripped and not stripped.startswith("-") and not stripped.startswith("#"):
+                    in_guild_ids = False
+                if in_guild_ids and stripped == f"- {gid}":
                     continue
                 new_lines.append(line)
             path.write_text('\n'.join(new_lines), encoding="utf-8")
 
-        # 2. Update memory
+        # 2. Update memory & remove admin_group from target guild
         settings.admin_guild_ids.remove(gid)
-
-        # 3. Sync
         target_guild = discord.Object(id=gid)
-        
         try:
+            self.bot.tree.remove_command("admin", guild=target_guild)
             await self.bot.tree.sync(guild=target_guild)
-            await interaction.followup.send(f"✅ Successfully removed `{gid}` from admin list and unsynced commands!", ephemeral=True)
+            await interaction.followup.send(f"✅ Successfully removed `{gid}` from admin servers and unsynced `/admin` commands!", ephemeral=True)
         except Exception as e:
             await interaction.followup.send(f"⚠️ Removed `{gid}` from config, but failed to unsync commands right now: {e}\n\n*Admin commands will disappear in that server after the next bot restart.*", ephemeral=True)
 
@@ -1904,9 +1893,9 @@ class AdminCog(commands.Cog, name="Admin"):
             
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @server_group.command(name="leave", description="Make the bot leave a specific server")
+    @server_group.command(name="leave", description="Make the bot leave a specific server (Root Owner only)")
     async def server_leave(self, interaction: discord.Interaction, guild_id: str):
-        if not await self.check_admin(interaction):
+        if not await self.check_root_owner(interaction):
             return
         
         try:
@@ -1987,12 +1976,17 @@ class AdminCog(commands.Cog, name="Admin"):
     @season_group.command(name="start")
     @app_commands.describe(
         name="The name of the new season (e.g. 'Season 1')",
-        duration_days="How many days the season will last",
+        duration_days="How many days the season will last (1-365)",
     )
     async def admin_season_start(
-        self, interaction: discord.Interaction, name: str, duration_days: int
+        self,
+        interaction: discord.Interaction,
+        name: str,
+        duration_days: app_commands.Range[int, 1, 365],
     ):
         """Start a new Quick Sim season and reset all ratings to 1000."""
+        if not await self.check_admin(interaction):
+            return
         from datetime import timedelta, timezone, datetime
         await interaction.response.defer(ephemeral=False)
 
@@ -2003,22 +1997,140 @@ class AdminCog(commands.Cog, name="Admin"):
         end_date = datetime.now(timezone.utc) + timedelta(days=duration_days)
         new_season = await SimSeason.objects.acreate(
             name=name,
+            started_by_user_id=interaction.user.id,
+            started_by_username=interaction.user.name,
             end_date=end_date,
             is_active=True
         )
 
         embed = discord.Embed(
             title="🏆 New Season Started!",
-            description=f"**{new_season.name}** has begun and will last for {duration_days} days.\nAll Quick Sim ratings have been reset to 1000 Trophies.",
+            description=(
+                f"**{new_season.name}** has begun and will last for {duration_days} days.\n"
+                f"All Quick Sim ratings have been reset to 1000 Trophies.\n"
+                f"Started by: {interaction.user.mention} (`{interaction.user.id}`)"
+            ),
             color=discord.Color.gold()
         )
         await interaction.followup.send(embed=embed)
 
+    # ── Star Pass Admin Controls ─────────────────────────────
 
-    @admin_group.command(name="dm", description="Send a DM to all registered users")
+    @starpass_group.command(name="start", description="Start a new FC Star Pass season with default 15 tiers")
+    @app_commands.describe(
+        name="Star Pass name (e.g. 'Star Pass Season 1')",
+        duration_days="Season duration in days (1-365)",
+        seed_default_tiers="Automatically seed 15 balanced XP tiers (default True)",
+    )
+    async def admin_starpass_start(
+        self,
+        interaction: discord.Interaction,
+        name: str,
+        duration_days: app_commands.Range[int, 1, 365] = 30,
+        seed_default_tiers: bool = True,
+    ):
+        if not await self.check_admin(interaction):
+            return
+        from datetime import timedelta, timezone, datetime
+        from core.models import StarPassSeason, StarPassTier, Pack
+        await interaction.response.defer(ephemeral=False)
+
+        @sync_to_async
+        def create_sp():
+            StarPassSeason.objects.filter(is_active=True).update(is_active=False)
+            end_date = datetime.now(timezone.utc) + timedelta(days=duration_days)
+            season = StarPassSeason.objects.create(
+                name=name,
+                is_active=True,
+                end_date=end_date,
+                started_by_user_id=interaction.user.id,
+                started_by_username=interaction.user.name,
+            )
+            if seed_default_tiers:
+                daily_pack = Pack.objects.filter(code="daily").first()
+                weekly_pack = Pack.objects.filter(code="weekly").first()
+                premium_pack = Pack.objects.filter(code="premium").first()
+                tiers = []
+                for lvl in range(1, 16):
+                    req_xp = lvl * 300
+                    if lvl % 5 == 0 and premium_pack:
+                        f_type, f_amt, f_pack = "PACK", 1, premium_pack
+                    elif lvl % 3 == 0 and weekly_pack:
+                        f_type, f_amt, f_pack = "PACK", 1, weekly_pack
+                    elif lvl % 2 == 0 and daily_pack:
+                        f_type, f_amt, f_pack = "PACK", 1, daily_pack
+                    else:
+                        f_type, f_amt, f_pack = "POINTS", lvl * 300, None
+
+                    p_type = "PACK" if premium_pack and lvl % 5 == 0 else ("PACK" if weekly_pack and lvl % 2 == 0 else "POINTS")
+                    p_pack = premium_pack if (premium_pack and lvl % 5 == 0) else (weekly_pack if (weekly_pack and lvl % 2 == 0) else None)
+                    p_amt = 2 if (lvl == 15 and p_type == "PACK") else (1 if p_type == "PACK" else lvl * 400)
+
+                    tiers.append(
+                        StarPassTier(
+                            season=season,
+                            level=lvl,
+                            required_xp=req_xp,
+                            free_reward_type=f_type,
+                            free_amount=f_amt,
+                            free_pack=f_pack,
+                            premium_reward_type=p_type,
+                            premium_amount=p_amt,
+                            premium_pack=p_pack,
+                        )
+                    )
+                StarPassTier.objects.bulk_create(tiers)
+            return season
+
+        season = await create_sp()
+        embed = discord.Embed(
+            title="🌟 New FC Star Pass Season Started!",
+            description=(
+                f"**{season.name}** is now live for **{duration_days} days**!\n"
+                f"Complete `/objectives` and `/weekly` to earn XP and unlock `/starpass` tiers.\n"
+                f"Started by: {interaction.user.mention} (`{interaction.user.id}`)"
+            ),
+            color=discord.Color.gold(),
+        )
+        await interaction.followup.send(embed=embed)
+
+    @starpass_group.command(name="end", description="End the currently active FC Star Pass season")
+    async def admin_starpass_end(self, interaction: discord.Interaction):
+        if not await self.check_admin(interaction):
+            return
+        from core.models import StarPassSeason
+        updated = await StarPassSeason.objects.filter(is_active=True).aupdate(is_active=False)
+        if updated:
+            await interaction.response.send_message(f"🛑 Ended {updated} active Star Pass season(s).", ephemeral=True)
+        else:
+            await interaction.response.send_message("ℹ️ No active Star Pass season to end.", ephemeral=True)
+
+    @starpass_group.command(name="grant_xp", description="Grant Star Pass & Profile XP to a user")
+    @app_commands.describe(user="Target user", amount="XP amount to award")
+    async def admin_starpass_grant_xp(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member,
+        amount: app_commands.Range[int, 1, 100000],
+    ):
+        if not await self.check_admin(interaction):
+            return
+        from core.objectives import award_user_xp
+        db_user, _ = await DiscordUser.objects.aget_or_create(
+            discord_id=user.id, defaults={"username": user.name}
+        )
+        res = await award_user_xp(db_user.discord_id, amount)
+        sp_note = f" | Star Pass XP: **{res['season_xp']}**" if res.get("season_name") else ""
+        await interaction.response.send_message(
+            f"✅ Granted **+{amount} XP** to {user.mention}! (Total XP: **{res['total_xp']}**{sp_note})",
+            ephemeral=True,
+        )
+
+
+    @admin_group.command(name="dm", description="Send a DM to all registered users (Root Owner only)")
     @app_commands.describe(message="The message to send to everyone")
     async def admin_dm(self, interaction: discord.Interaction, message: str):
-        if not await self.check_admin(interaction):
+        if not await self.check_root_owner(interaction):
             return
             
         @sync_to_async
@@ -2029,17 +2141,31 @@ class AdminCog(commands.Cog, name="Admin"):
         est_seconds = count * 1.5
         est_time = f"{est_seconds / 60:.1f} minutes" if est_seconds > 60 else f"{est_seconds} seconds"
         
+        invoker_id = interaction.user.id
+
         class ConfirmView(discord.ui.View):
             def __init__(self, bot, message_content, total_count):
                 super().__init__(timeout=60)
                 self.bot = bot
                 self.message_content = message_content
                 self.total_count = total_count
+                self._started = False
+
+            async def interaction_check(self, btn_interaction: discord.Interaction) -> bool:
+                if btn_interaction.user.id != invoker_id or not await self.bot.is_root_owner(btn_interaction.user):
+                    await btn_interaction.response.send_message("❌ Only the invoking Root Owner can confirm this.", ephemeral=True)
+                    return False
+                return True
                 
             @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
             async def confirm(self, btn_interaction: discord.Interaction, button: discord.ui.Button):
-                await btn_interaction.response.send_message("Starting mass DM in the background...", ephemeral=True)
+                if self._started:
+                    return await btn_interaction.response.send_message("Mass DM already started.", ephemeral=True)
+                self._started = True
                 self.stop()
+                for child in self.children:
+                    child.disabled = True
+                await btn_interaction.response.edit_message(content="Starting mass DM in the background...", view=self)
                 
                 async def do_mass_dm():
                     users = await sync_to_async(list)(DiscordUser.objects.values_list('discord_id', flat=True))
@@ -2061,8 +2187,10 @@ class AdminCog(commands.Cog, name="Admin"):
 
             @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
             async def cancel(self, btn_interaction: discord.Interaction, button: discord.ui.Button):
-                await btn_interaction.response.send_message("Cancelled.", ephemeral=True)
                 self.stop()
+                for child in self.children:
+                    child.disabled = True
+                await btn_interaction.response.edit_message(content="Cancelled.", view=self)
                 
         view = ConfirmView(self.bot, message, count)
         await interaction.response.send_message(
@@ -2074,4 +2202,9 @@ class AdminCog(commands.Cog, name="Admin"):
 
 
 async def setup(bot):
-    await bot.add_cog(AdminCog(bot))
+    admin_guilds = [discord.Object(id=int(g)) for g in (settings.admin_guild_ids or [])]
+    if admin_guilds:
+        await bot.add_cog(AdminCog(bot), guilds=admin_guilds)
+    else:
+        log.warning("config.yml admin.guild-ids is empty — loading AdminCog globally (protected by cog interaction_check).")
+        await bot.add_cog(AdminCog(bot))

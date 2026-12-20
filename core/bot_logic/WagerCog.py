@@ -5,10 +5,223 @@ import discord
 from asgiref.sync import sync_to_async
 from discord import app_commands
 from discord.ext import commands
+from django.db import transaction
 
-from core.models import CardTemplate, DiscordUser, UserCard
-from core.utils import generate_card_image
+from core.models import DiscordUser, FavouriteCard, Lineup, UserCard
 from core.objectives import update_objective_progress
+from core.utils import CardListView
+
+
+# ── Pure 5-Penalty Shootout Simulator (FIFA Clinch + Zero Predictability) ──
+
+def roll_wager_kick() -> tuple[str, bool]:
+    """
+    Independently rolls one penalty kick outcome.
+    65% GOAL, 25% SAVED, 10% MISSED.
+    Returns (outcome_code, scored_bool).
+    """
+    r = random.random()
+    if r < 0.65:
+        return "GOAL", True
+    elif r < 0.90:
+        return "SAVED", False
+    return "MISS", False
+
+
+def simulate_wager_shootout(regulation_rounds: int = 5) -> dict:
+    """
+    Simulates an exciting 5-penalty wager shootout:
+    - 5 regulation rounds where BOTH players independently roll each kick (zero line-1 predictability).
+    - FIFA early mathematical clinch: stops immediately if one player can no longer be caught.
+    - If still tied after 5 kicks each, enters Sudden Death rounds until one finishes ahead.
+    - Exact 50.0% / 50.0% fair odds between player A and player B.
+    """
+    num_regulation_rounds = max(1, int(regulation_rounds or 5))
+    first_key = random.choice(["A", "B"])
+    second_key = "B" if first_key == "A" else "A"
+
+    scores = {"A": 0, "B": 0}
+    kicks_taken = {"A": 0, "B": 0}
+    rounds = []
+
+    def _is_clinched() -> bool:
+        rem_a = max(0, num_regulation_rounds - kicks_taken["A"])
+        rem_b = max(0, num_regulation_rounds - kicks_taken["B"])
+        return (scores["A"] > scores["B"] + rem_b) or (scores["B"] > scores["A"] + rem_a)
+
+    for r_num in range(1, num_regulation_rounds + 1):
+        round_kicks = []
+        out1, scored1 = roll_wager_kick()
+        kicks_taken[first_key] += 1
+        if scored1:
+            scores[first_key] += 1
+        round_kicks.append((first_key, out1, scored1))
+
+        if not _is_clinched():
+            out2, scored2 = roll_wager_kick()
+            kicks_taken[second_key] += 1
+            if scored2:
+                scores[second_key] += 1
+            round_kicks.append((second_key, out2, scored2))
+
+        rounds.append({
+            "round": r_num,
+            "sudden_death": False,
+            "kicks": round_kicks,
+            "score_after": dict(scores),
+        })
+        if _is_clinched():
+            break
+
+    sd_num = 0
+    while scores["A"] == scores["B"]:
+        sd_num += 1
+        out1, scored1 = roll_wager_kick()
+        if scored1:
+            scores[first_key] += 1
+        out2, scored2 = roll_wager_kick()
+        if scored2:
+            scores[second_key] += 1
+        rounds.append({
+            "round": num_regulation_rounds + sd_num,
+            "sd_index": sd_num,
+            "sudden_death": True,
+            "kicks": [
+                (first_key, out1, scored1),
+                (second_key, out2, scored2),
+            ],
+            "score_after": dict(scores),
+        })
+        if sd_num >= 20:
+            break
+
+    winner_key = "A" if scores["A"] > scores["B"] else (
+        "B" if scores["B"] > scores["A"] else random.choice(["A", "B"])
+    )
+    return {
+        "winner_key": winner_key,
+        "loser_key": "B" if winner_key == "A" else "A",
+        "num_regulation_rounds": num_regulation_rounds,
+        "first_key": first_key,
+        "rounds": rounds,
+        "scores": scores,
+    }
+
+
+def _format_stake_field(cards: list) -> str:
+    if not cards:
+        return "Empty"
+    lines = []
+    total_len = 0
+    for idx, c in enumerate(cards):
+        ref_tag = " ✨" if getattr(c, "refractor", "NONE") != "NONE" else ""
+        line = f"• `#{c.card_id}` **{c.template.name}** ({c.template.ovr}){ref_tag}"
+        if total_len + len(line) + 35 > 1000:
+            remaining = len(cards) - idx
+            lines.append(f"*...and {remaining} more card(s)*")
+            break
+        lines.append(line)
+        total_len += len(line) + 1
+    return "\n".join(lines)
+
+
+class WagerInviteView(discord.ui.View):
+    """Consent gate so challengers cannot grief-lock other players into active wagers."""
+
+    def __init__(self, cog, challenger: discord.Member, target: discord.Member):
+        super().__init__(timeout=60)
+        self.cog = cog
+        self.challenger = challenger
+        self.target = target
+        self.message: discord.Message | None = None
+        self._resolved = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if hasattr(self.cog.bot, "blacklist_check"):
+            if not await self.cog.bot.blacklist_check(interaction):
+                return False
+        if interaction.user.id not in (self.challenger.id, self.target.id):
+            await interaction.response.send_message(
+                "This wager challenge isn't for you!", ephemeral=True
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="✅ Accept Wager", style=discord.ButtonStyle.success)
+    async def accept(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.target.id:
+            return await interaction.response.send_message(
+                f"Only {self.target.mention} can accept this challenge!", ephemeral=True
+            )
+        if self._resolved:
+            return await interaction.response.send_message("Challenge already handled.", ephemeral=True)
+
+        if self.challenger.id in self.cog.active_wagers or self.target.id in self.cog.active_wagers:
+            self._resolved = True
+            for child in self.children:
+                child.disabled = True
+            await interaction.response.edit_message(
+                content="❌ One of you is already in another active wager.", view=self
+            )
+            self.stop()
+            return
+
+        self._resolved = True
+        self.stop()
+
+        @sync_to_async
+        def init_users():
+            DiscordUser.objects.get_or_create(
+                discord_id=self.challenger.id,
+                defaults={"username": self.challenger.name},
+            )
+            DiscordUser.objects.get_or_create(
+                discord_id=self.target.id,
+                defaults={"username": self.target.name},
+            )
+
+        await init_users()
+
+        arena = WagerArena(self.cog, self.challenger, self.target)
+        self.cog.active_wagers[self.challenger.id] = arena
+        self.cog.active_wagers[self.target.id] = arena
+
+        await interaction.response.edit_message(
+            content=None, embed=arena.generate_embed(), view=arena
+        )
+        arena.message = interaction.message
+
+    @discord.ui.button(label="❌ Decline", style=discord.ButtonStyle.danger)
+    async def decline(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self._resolved:
+            return await interaction.response.send_message("Challenge already handled.", ephemeral=True)
+        self._resolved = True
+        for child in self.children:
+            child.disabled = True
+        who = interaction.user.display_name
+        await interaction.response.edit_message(
+            content=f"🚫 Wager challenge cancelled/declined by **{who}**.",
+            embed=None,
+            view=self,
+        )
+        self.stop()
+
+    async def on_timeout(self):
+        if self._resolved:
+            return
+        self._resolved = True
+        for child in self.children:
+            child.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(
+                    content=f"⏰ Wager challenge from {self.challenger.mention} to {self.target.mention} expired.",
+                    embed=None,
+                    view=self,
+                )
+            except Exception:
+                pass
+
 
 class WagerArena(discord.ui.View):
     def __init__(self, cog, user_a: discord.Member, user_b: discord.Member):
@@ -29,15 +242,46 @@ class WagerArena(discord.ui.View):
         self.remove_item(self.btn_confirm)
         self.remove_item(self.btn_decline)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if hasattr(self.cog.bot, "blacklist_check"):
+            if not await self.cog.bot.blacklist_check(interaction):
+                return False
+        if interaction.user.id not in (self.user_a.id, self.user_b.id):
+            await interaction.response.send_message(
+                "You are not part of this wager!", ephemeral=True
+            )
+            return False
+        return True
+
     def end_wager_state(self):
         self.completed = True
-        self.cog.active_wagers.pop(self.user_a.id, None)
-        self.cog.active_wagers.pop(self.user_b.id, None)
+        if self.cog.active_wagers.get(self.user_a.id) is self:
+            self.cog.active_wagers.pop(self.user_a.id, None)
+        if self.cog.active_wagers.get(self.user_b.id) is self:
+            self.cog.active_wagers.pop(self.user_b.id, None)
+
+    async def on_timeout(self):
+        if self._resolving or self.completed:
+            return
+        self.status = "⏰ Wager timed out after 10 minutes of inactivity."
+        for child in self.children:
+            child.disabled = True
+        self.end_wager_state()
+        if self.message:
+            try:
+                await self.message.edit(embed=self.generate_embed(), view=self)
+            except Exception:
+                pass
 
     def generate_embed(self):
+        desc = (
+            f"{self.user_a.mention} vs {self.user_b.mention}\n\n"
+            f"Use `/wager add <player>` to add cards to your stake.\n\n"
+            f"**Status:**\n{self.status}"
+        )
         embed = discord.Embed(
             title="🏟️ WAGER ARENA 🏟️",
-            description=f"{self.user_a.mention} vs {self.user_b.mention}\n\nUse `/wager add <player>` to add cards to your stake.\n\n**Status:** {self.status}",
+            description=desc[:4000],
             color=discord.Color.red(),
         )
 
@@ -47,18 +291,9 @@ class WagerArena(discord.ui.View):
         else:
             state_a = "🔒 LOCKED" if self.locked["A"] else "🔓 Unlocked"
 
-        stake_a_text = (
-            "\n".join(
-                [
-                    f"• [{c.card_id}] **{c.template.name}** ({c.template.ovr})"
-                    for c in self.stakes["A"]
-                ]
-            )
-            or "Empty"
-        )
         embed.add_field(
             name=f"🔵 {self.user_a.display_name}'s Stake\n{state_a}",
-            value=stake_a_text,
+            value=_format_stake_field(self.stakes["A"]),
             inline=True,
         )
 
@@ -68,24 +303,13 @@ class WagerArena(discord.ui.View):
         else:
             state_b = "🔒 LOCKED" if self.locked["B"] else "🔓 Unlocked"
 
-        stake_b_text = (
-            "\n".join(
-                [
-                    f"• [{c.card_id}] **{c.template.name}** ({c.template.ovr})"
-                    for c in self.stakes["B"]
-                ]
-            )
-            or "Empty"
-        )
         embed.add_field(
             name=f"🔴 {self.user_b.display_name}'s Stake\n{state_b}",
-            value=stake_b_text,
+            value=_format_stake_field(self.stakes["B"]),
             inline=True,
         )
 
-        # Add a footer
-        embed.set_footer(text="Matchdex Bot • Penalty Shootout Theme")
-
+        embed.set_footer(text="MatchDex • 5-Penalty Wager Showdown (+ Sudden Death)")
         return embed
 
     def get_user_key(self, user_id):
@@ -97,7 +321,7 @@ class WagerArena(discord.ui.View):
 
     def transition_to_confirm(self):
         self.confirm_mode = True
-        self.status = "✅ Both players locked! Now confirm to conclude this wager."
+        self.status = "✅ Both players locked! Now confirm to start the shootout."
         self.remove_item(self.btn_lock)
         self.remove_item(self.btn_clear)
         self.remove_item(self.btn_cancel)
@@ -107,14 +331,15 @@ class WagerArena(discord.ui.View):
     async def update_message(self, interaction=None):
         embed = self.generate_embed()
         if interaction and not interaction.response.is_done():
-            # If the interaction hasn't been responded to yet, we could use this,
-            # but usually we've deferred. If deferred, we edit the original message.
             try:
                 await interaction.message.edit(embed=embed, view=self)
             except Exception:
                 await interaction.edit_original_response(embed=embed, view=self)
         elif self.message:
-            await self.message.edit(embed=embed, view=self)
+            try:
+                await self.message.edit(embed=embed, view=self)
+            except Exception:
+                pass
 
     @discord.ui.button(label="🟢 Lock / Unlock", style=discord.ButtonStyle.green, row=0)
     async def btn_lock(
@@ -122,22 +347,20 @@ class WagerArena(discord.ui.View):
     ):
         key = self.get_user_key(interaction.user.id)
         if not key:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "You are not part of this wager!", ephemeral=True
             )
-            return
+        if self.confirm_mode or self._resolving or self.completed:
+            return await interaction.response.send_message(
+                "This wager is already locked for confirmation!", ephemeral=True
+            )
 
-        # Toggle lock
         self.locked[key] = not self.locked[key]
 
         if self.locked["A"] and self.locked["B"]:
-            # Both locked!
             self.transition_to_confirm()
-            await interaction.response.defer()
-            await self.update_message()
-        else:
-            await interaction.response.defer()
-            await self.update_message()
+        await interaction.response.defer()
+        await self.update_message()
 
     @discord.ui.button(
         label="🔄 Clear Stake", style=discord.ButtonStyle.secondary, row=1
@@ -147,16 +370,17 @@ class WagerArena(discord.ui.View):
     ):
         key = self.get_user_key(interaction.user.id)
         if not key:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "You are not part of this wager!", ephemeral=True
             )
-            return
-
+        if self.confirm_mode or self._resolving or self.completed:
+            return await interaction.response.send_message(
+                "Cannot clear stakes after both sides locked!", ephemeral=True
+            )
         if self.locked[key]:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "You cannot clear stakes while locked! Unlock first.", ephemeral=True
             )
-            return
 
         self.stakes[key] = []
         await interaction.response.defer()
@@ -168,15 +392,13 @@ class WagerArena(discord.ui.View):
     ):
         key = self.get_user_key(interaction.user.id)
         if not key:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "You are not part of this wager!", ephemeral=True
             )
-            return
         if self._resolving or self.completed:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "This wager is already resolving or completed!", ephemeral=True
             )
-            return
 
         self.status = f"🚫 Wager cancelled by {interaction.user.display_name}."
         for child in self.children:
@@ -192,26 +414,23 @@ class WagerArena(discord.ui.View):
     ):
         key = self.get_user_key(interaction.user.id)
         if not key:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "You are not part of this wager!", ephemeral=True
             )
-            return
         if self._resolving or self.completed:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "This wager is already resolving!", ephemeral=True
             )
-            return
         if self.confirmed[key]:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "You have already confirmed!", ephemeral=True
             )
-            return
 
         self.confirmed[key] = True
 
         if self.confirmed["A"] and self.confirmed["B"]:
             self._resolving = True
-            self.status = "⚽ Both players confirmed! Preparing for Penalty Shootout..."
+            self.status = "⚽ Both players confirmed! Verifying stakes & preparing shootout..."
             for child in self.children:
                 child.disabled = True
             await interaction.response.defer()
@@ -227,15 +446,13 @@ class WagerArena(discord.ui.View):
     ):
         key = self.get_user_key(interaction.user.id)
         if not key:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "You are not part of this wager!", ephemeral=True
             )
-            return
         if self._resolving or self.completed:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "This wager is already resolving or completed!", ephemeral=True
             )
-            return
 
         self.status = f"🚫 Wager declined by {interaction.user.display_name}."
         for child in self.children:
@@ -249,92 +466,277 @@ class WagerArena(discord.ui.View):
         if self.completed:
             return
         self._resolving = True
-        # 10 second penalty shootout simulation
-        await asyncio.sleep(2)
 
-        # Decide winner randomly 50/50
-        winner_key = random.choice(["A", "B"])
-        loser_key = "B" if winner_key == "A" else "A"
+        ids_a = [c.id for c in self.stakes["A"]]
+        ids_b = [c.id for c in self.stakes["B"]]
 
-        winner_user = self.user_a if winner_key == "A" else self.user_b
-        loser_user = self.user_b if winner_key == "A" else self.user_a
+        try:
+            # Step 1: Pre-shootout ownership check so invalid stakes never even animate
+            @sync_to_async
+            def _verify_pre_stakes():
+                ok_a = UserCard.objects.filter(
+                    id__in=ids_a, owner__discord_id=self.user_a.id
+                ).count() == len(ids_a)
+                ok_b = UserCard.objects.filter(
+                    id__in=ids_b, owner__discord_id=self.user_b.id
+                ).count() == len(ids_b)
+                return ok_a and ok_b
 
-        # Determine who shoots first for immersion
-        first_shooter = random.choice(["A", "B"])
-        second_shooter = "B" if first_shooter == "A" else "A"
+            if not await _verify_pre_stakes():
+                self.status = (
+                    "❌ **Wager Aborted!** One or more staked cards are no longer owned by their original player. "
+                    "No cards were transferred."
+                )
+                await self.update_message()
+                return
 
-        first_user = self.user_a if first_shooter == "A" else self.user_b
-        second_user = self.user_b if first_shooter == "A" else self.user_a
+            # Step 2: Simulate suspenseful 1-3 independent rounds (+ Sudden Death if tied)
+            sim = simulate_wager_shootout()
+            winner_key = sim["winner_key"]
+            loser_key = sim["loser_key"]
+            winner_user = self.user_a if winner_key == "A" else self.user_b
+            loser_user = self.user_b if winner_key == "A" else self.user_a
 
-        first_scores = first_shooter == winner_key
+            user_map = {"A": self.user_a, "B": self.user_b}
+            running_scores = {"A": 0, "B": 0}
+            dots = {"A": [], "B": []}
+            log_lines: list[str] = []
 
-        # Part 1: First shooter
-        self.status = f"👟 {first_user.display_name} steps up to the penalty spot..."
-        await self.update_message()
-        await asyncio.sleep(2)
+            def _render_live(extra_line: str = "") -> str:
+                sb = (
+                    f"**Score:** 🔵 {self.user_a.display_name} `{running_scores['A']}` - `{running_scores['B']}` {self.user_b.display_name} 🔴\n"
+                    f"🔵 {''.join(dots['A']) or '—'} | 🔴 {''.join(dots['B']) or '—'}"
+                )
+                recent = log_lines[-8:]
+                if extra_line:
+                    recent = recent + [extra_line]
+                return sb + "\n\n" + "\n".join(recent)
 
-        if first_scores:
-            self.status += " and SCORES! 🥅"
-        else:
-            self.status += " and it's SAVED! 🧤"
-        await self.update_message()
-        await asyncio.sleep(2)
+            await asyncio.sleep(1.2)
 
-        # Part 2: Second shooter
-        self.status += (
-            f"\n👟 {second_user.display_name} steps up to the penalty spot..."
+            for r in sim["rounds"]:
+                if r["sudden_death"]:
+                    log_lines.append(f"⚡ **SUDDEN DEATH — Round {r['sd_index']}**")
+                else:
+                    log_lines.append(f"🎯 **Penalty {r['round']} / 5**")
+
+                for kicker_key, outcome, scored in r["kicks"]:
+                    kicker = user_map[kicker_key]
+                    self.status = _render_live(
+                        f"👟 {kicker.display_name} steps up to the penalty spot..."
+                    )
+                    await self.update_message()
+                    await asyncio.sleep(1.0)
+
+                    if outcome == "GOAL":
+                        running_scores[kicker_key] += 1
+                        dots[kicker_key].append("⚽")
+                        res_txt = f"⚽ **{kicker.display_name}** SCORES!"
+                    elif outcome == "SAVED":
+                        dots[kicker_key].append("🧤")
+                        res_txt = f"🧤 **{kicker.display_name}**'s shot is SAVED!"
+                    else:
+                        dots[kicker_key].append("💨")
+                        res_txt = f"💨 **{kicker.display_name}** fires WIDE!"
+
+                    log_lines.append(res_txt)
+                    self.status = _render_live()
+                    await self.update_message()
+                    await asyncio.sleep(0.9)
+
+            # Step 3: Atomic ownership verification & transfer
+            loser_card_ids = ids_b if winner_key == "A" else ids_a
+
+            @sync_to_async
+            def _atomic_transfer():
+                with transaction.atomic():
+                    # Lock both users deterministically to prevent deadlocks
+                    u_ids = sorted([self.user_a.id, self.user_b.id])
+                    locked_users = {
+                        u.discord_id: u
+                        for u in DiscordUser.objects.select_for_update().filter(
+                            discord_id__in=u_ids
+                        )
+                    }
+                    user_a_db = locked_users.get(self.user_a.id)
+                    user_b_db = locked_users.get(self.user_b.id)
+                    if not user_a_db or not user_b_db:
+                        return "MISSING_USER", None, None
+
+                    all_ids = sorted(set(ids_a + ids_b))
+                    locked_cards = {
+                        c.id: c
+                        for c in UserCard.objects.select_for_update().filter(id__in=all_ids)
+                    }
+
+                    # Verify BOTH sides STILL own 100% of their staked cards
+                    for cid in ids_a:
+                        c = locked_cards.get(cid)
+                        if not c or c.owner_id != user_a_db.discord_id:
+                            return "OWNERSHIP_CHANGED", None, None
+                    for cid in ids_b:
+                        c = locked_cards.get(cid)
+                        if not c or c.owner_id != user_b_db.discord_id:
+                            return "OWNERSHIP_CHANGED", None, None
+
+                    winner_db = user_a_db if winner_key == "A" else user_b_db
+                    loser_db = user_b_db if winner_key == "A" else user_a_db
+
+                    if loser_card_ids:
+                        UserCard.objects.filter(id__in=loser_card_ids).update(owner=winner_db)
+                        FavouriteCard.objects.filter(card_id__in=loser_card_ids).delete()
+
+                        # Clear transferred cards from all lineup slots
+                        slot_fields = [
+                            "gk", "df1", "df2", "df3", "df4", "df5",
+                            "md1", "md2", "md3", "md4", "md5",
+                            "at1", "at2", "at3", "at4",
+                            "sub1", "sub2", "sub3",
+                        ]
+                        for sf in slot_fields:
+                            Lineup.objects.filter(**{f"{sf}_id__in": loser_card_ids}).update(
+                                **{sf: None}
+                            )
+
+                        transferred_n = len(loser_card_ids)
+                        winner_db.cards_collected += transferred_n
+                        loser_db.cards_collected = max(0, loser_db.cards_collected - transferred_n)
+                        winner_db.save(update_fields=["cards_collected"])
+                        loser_db.save(update_fields=["cards_collected"])
+
+                    return "OK", winner_db, loser_db
+
+            tx_status, winner_db, loser_db = await _atomic_transfer()
+            if tx_status != "OK":
+                self.status = (
+                    "❌ **Wager Aborted During Transfer!** A staked card was moved or deleted mid-shootout. "
+                    "No cards were transferred."
+                )
+                await self.update_message()
+                return
+
+            if ids_a or ids_b:
+                await update_objective_progress(winner_db, "play_wager")
+                await update_objective_progress(loser_db, "play_wager")
+
+            final_board = _render_live()
+            self.status = (
+                f"{final_board}\n\n"
+                f"🏆 **{winner_user.mention} WINS THE SHOWDOWN ({running_scores['A']}-{running_scores['B']})!** 🏆\n"
+                f"All staked cards have been transferred to the winner."
+            )
+            await self.update_message()
+        finally:
+            self.end_wager_state()
+
+
+class WagerBulkAddSelect(discord.ui.Select):
+    def __init__(self, cards):
+        options = [
+            discord.SelectOption(
+                label=f"{c.template.display_name} ({c.template.ovr})"[:100],
+                description=f"ID: #{c.card_id} | {c.template.rarity}"[:100],
+                value=c.card_id,
+            )
+            for c in cards[:25]
+        ]
+        super().__init__(
+            placeholder="Select cards to add to your wager stake...",
+            options=options,
+            min_values=1,
+            max_values=len(options),
         )
-        await self.update_message()
-        await asyncio.sleep(2)
 
-        # The result must guarantee the predetermined winner wins
-        # E.g. if User A won, but User B (first) scored, User A must score to tie, then User B misses sudden death, User A scores.
-        # Alternatively, we can just script a direct outcome to avoid complex sudden death formatting for now.
-        if winner_key == second_shooter:
-            # Second shooter won
-            if first_scores:
-                self.status += " and SCORES! 🥅\n\n🔄 SUDDEN DEATH: The opposing keeper makes a crucial blunder next round!"
-            else:
-                self.status += " and SCORES! 🥅"
-        else:
-            # Second shooter lost
-            if first_scores:
-                self.status += " and it's SAVED! 🧤"
-            else:
-                self.status += " misses completely! 🚫"
+    async def callback(self, interaction: discord.Interaction):
+        if isinstance(self.view, WagerBulkAddView):
+            await self.view.add_selected_cards(interaction, self.values)
 
-        await self.update_message()
-        await asyncio.sleep(2)
 
-        # Part 3: Transfer logic DB
-        cards_to_transfer = self.stakes[loser_key]
+class WagerBulkAddView(CardListView):
+    def __init__(self, user_db, sort_by, bot, arena: WagerArena, reverse=False, event=None):
+        super().__init__(
+            user_db, sort_by, bot, reverse=reverse, ephemeral=True, requester_id=user_db.discord_id, event=event
+        )
+        self.arena = arena
+
+    def add_selection_menu(self, cards):
+        if cards:
+            select = WagerBulkAddSelect(cards)
+            select.row = 2
+            self.add_item(select)
+
+    def add_utility_buttons(self, interaction):
+        add_all_btn = discord.ui.Button(
+            label="Add All on Page", style=discord.ButtonStyle.success, row=1
+        )
+
+        async def cb_add_all(it: discord.Interaction):
+            card_ids = [c.card_id for c in self.current_cards]
+            await self.add_selected_cards(it, card_ids)
+
+        add_all_btn.callback = cb_add_all
+        self.add_item(add_all_btn)
+
+        quit_btn = discord.ui.Button(label="Done", style=discord.ButtonStyle.primary, row=1)
+
+        async def cb_quit(it: discord.Interaction):
+            await it.response.edit_message(content="✅ Finished adding cards to wager.", view=None)
+            self.stop()
+
+        quit_btn.callback = cb_quit
+        self.add_item(quit_btn)
+
+    async def add_selected_cards(self, interaction: discord.Interaction, card_ids: list[str]):
+        await interaction.response.defer(ephemeral=True)
+        arena = self.arena
+        if arena.completed or arena._resolving or arena.confirm_mode:
+            return await interaction.followup.send(
+                "This wager is locked, resolving, or already finished!", ephemeral=True
+            )
+        key = arena.get_user_key(interaction.user.id)
+        if not key:
+            return await interaction.followup.send("You are not part of this wager!", ephemeral=True)
+        if arena.locked[key]:
+            return await interaction.followup.send(
+                "Your wager is locked! Unlock it first.", ephemeral=True
+            )
+
+        existing_ids = {c.id for c in arena.stakes["A"]} | {c.id for c in arena.stakes["B"]}
+        remaining_slots = max(0, 25 - len(arena.stakes[key]))
+        if remaining_slots == 0:
+            return await interaction.followup.send(
+                "You already reached the **25 card** maximum stake limit!", ephemeral=True
+            )
 
         @sync_to_async
-        def get_wager_users():
-            return DiscordUser.objects.get(discord_id=winner_user.id), DiscordUser.objects.get(discord_id=loser_user.id)
-            
-        winner_db, loser_db = await get_wager_users()
+        def _fetch_cards():
+            return list(
+                UserCard.objects.filter(
+                    owner__discord_id=interaction.user.id, card_id__in=card_ids
+                ).select_related("template")
+            )
 
-        if cards_to_transfer:
-            @sync_to_async
-            def do_transfer():
-                for card in cards_to_transfer:
-                    card.owner = winner_db
-                    card.save()
+        owned_cards = await _fetch_cards()
+        added = 0
+        for c in owned_cards:
+            if added >= remaining_slots:
+                break
+            if c.id in existing_ids:
+                continue
+            arena.stakes[key].append(c)
+            existing_ids.add(c.id)
+            added += 1
 
-            await do_transfer()
-            
-            from core.utils import clear_card_from_lineups
-            for card in cards_to_transfer:
-                await clear_card_from_lineups(card.id)
-
-        if self.stakes["A"] or self.stakes["B"]:
-            await update_objective_progress(winner_db, "play_wager")
-            await update_objective_progress(loser_db, "play_wager")
-
-        self.status += f"\n\n🏆 **{winner_user.mention} WINS THE SHOWDOWN!** 🏆\nAll staked cards have been transferred to the winner."
-        self.end_wager_state()
-        await self.update_message()
+        if added > 0:
+            await arena.update_message()
+            cap_note = " (hit 25-card stake cap)" if len(arena.stakes[key]) >= 25 else ""
+            await interaction.followup.send(
+                f"✅ Added **{added}** card(s) to your wager stake{cap_note}!", ephemeral=True
+            )
+        else:
+            await interaction.followup.send(
+                "No new cards were added (already staked or not owned).", ephemeral=True
+            )
 
 
 class WagerCog(commands.Cog, name="Wagers"):
@@ -352,65 +754,51 @@ class WagerCog(commands.Cog, name="Wagers"):
     )
     async def challenge(self, interaction: discord.Interaction, user: discord.Member):
         if user.id == interaction.user.id:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "You cannot challenge yourself!", ephemeral=True
             )
-            return
 
         if user.bot:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "You cannot challenge a bot!", ephemeral=True
             )
-            return
 
         if interaction.user.id in self.active_wagers or user.id in self.active_wagers:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "One of you is already in an active wager! Finish or cancel it first.",
                 ephemeral=True,
             )
-            return
 
-        # Ensure both users are in DB
-        @sync_to_async
-        def init_users():
-            DiscordUser.objects.get_or_create(
-                discord_id=interaction.user.id,
-                defaults={"username": interaction.user.name},
-            )
-            DiscordUser.objects.get_or_create(
-                discord_id=user.id, defaults={"username": user.name}
-            )
-
-        await init_users()
-
-        view = WagerArena(self, interaction.user, user)
-        self.active_wagers[interaction.user.id] = view
-        self.active_wagers[user.id] = view
-
-        # Send initial message
-        await interaction.response.send_message(embed=view.generate_embed(), view=view)
-        # Fetch the message to store in view
-        view.message = await interaction.original_response()
+        invite_view = WagerInviteView(self, interaction.user, user)
+        embed = discord.Embed(
+            title="⚔️ Wager Arena Challenge!",
+            description=(
+                f"{interaction.user.mention} has challenged {user.mention} to a **Wager Arena Penalty Showdown**!\n\n"
+                f"{user.mention}, click **Accept Wager** within 60 seconds to enter the arena."
+            ),
+            color=discord.Color.orange(),
+        )
+        await interaction.response.send_message(
+            content=user.mention, embed=embed, view=invite_view
+        )
+        invite_view.message = await interaction.original_response()
 
     async def card_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         @sync_to_async
         def get_matching_cards():
-            # Get cards owned by the user that match the search string
             qs = UserCard.objects.filter(
                 owner__discord_id=interaction.user.id
             ).select_related("template")
             if current:
                 qs = qs.filter(template__name__icontains=current)
-            # Limit to 25 to comply with Discord limits
             return list(qs[:25])
 
         cards = await get_matching_cards()
         choices = []
         for c in cards:
             name_display = f"{c.template.name} ({c.template.ovr} OVR) - ID: {c.card_id}"
-            # value must be string, we pass the card_id
             choices.append(
                 app_commands.Choice(name=name_display[:100], value=c.card_id)
             )
@@ -422,24 +810,35 @@ class WagerCog(commands.Cog, name="Wagers"):
     @app_commands.autocomplete(card_id=card_autocomplete)
     async def add(self, interaction: discord.Interaction, card_id: str):
         view = self.active_wagers.get(interaction.user.id)
-        if not view:
-            await interaction.response.send_message(
+        if not view or view.completed:
+            return await interaction.response.send_message(
                 "You are not part of an active wager!", ephemeral=True
             )
-            return
+
+        if view.confirm_mode or view._resolving:
+            return await interaction.response.send_message(
+                "Cannot add cards once both sides have locked for confirmation!",
+                ephemeral=True,
+            )
 
         key = view.get_user_key(interaction.user.id)
         if view.locked[key]:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 "Your wager is locked! Unlock it first.", ephemeral=True
             )
-            return
+
+        if len(view.stakes[key]) >= 25:
+            return await interaction.response.send_message(
+                "You can stake at most **25 cards** in a single wager.", ephemeral=True
+            )
+
+        clean_id = card_id.strip("# ")
 
         @sync_to_async
         def get_card():
             return (
                 UserCard.objects.filter(
-                    card_id=card_id, owner__discord_id=interaction.user.id
+                    card_id__iexact=clean_id, owner__discord_id=interaction.user.id
                 )
                 .select_related("template")
                 .first()
@@ -447,39 +846,113 @@ class WagerCog(commands.Cog, name="Wagers"):
 
         card = await get_card()
         if not card:
-            await interaction.response.send_message(
-                f"You don't own a card with ID `{card_id}`.", ephemeral=True
+            return await interaction.response.send_message(
+                f"You don't own a card with ID `{clean_id}`.", ephemeral=True
             )
-            return
 
-        # Check if already in wager
-        all_staked = [c.card_id for c in view.stakes["A"]] + [
-            c.card_id for c in view.stakes["B"]
+        all_staked = [c.id for c in view.stakes["A"]] + [
+            c.id for c in view.stakes["B"]
         ]
-        if card_id in all_staked:
-            await interaction.response.send_message(
+        if card.id in all_staked:
+            return await interaction.response.send_message(
                 "That card is already in the wager!", ephemeral=True
             )
-            return
 
-        # Add to stakes
         view.stakes[key].append(card)
 
         await interaction.response.send_message(
-            f"Added **{card.template.name}** to your wager stakes!", ephemeral=True
+            f"Added **{card.template.name}** (`#{card.card_id}`) to your wager stakes!",
+            ephemeral=True,
         )
         await view.update_message()
+
+    async def _run_bulk_add(
+        self,
+        interaction: discord.Interaction,
+        sort_by: str = "ovr",
+        reverse: bool = False,
+        event: str | None = None,
+    ):
+        arena = self.active_wagers.get(interaction.user.id)
+        if not arena or arena.completed:
+            return await interaction.response.send_message(
+                "You are not part of an active wager!", ephemeral=True
+            )
+        if arena.confirm_mode or arena._resolving:
+            return await interaction.response.send_message(
+                "Cannot add cards once both sides have locked for confirmation!",
+                ephemeral=True,
+            )
+        key = arena.get_user_key(interaction.user.id)
+        if arena.locked[key]:
+            return await interaction.response.send_message(
+                "Your wager is locked! Unlock it first.", ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        user_db, _ = await DiscordUser.objects.aget_or_create(
+            discord_id=interaction.user.id, defaults={"username": interaction.user.name}
+        )
+        bulk_view = WagerBulkAddView(
+            user_db, sort_by, self.bot, arena=arena, reverse=reverse, event=event
+        )
+        await bulk_view.update_view(interaction)
+
+    @wager_group.command(
+        name="bulk_add",
+        description="Add multiple cards at once to your active wager via a list menu",
+    )
+    @app_commands.choices(
+        sort_by=[
+            app_commands.Choice(name="OVR (Highest)", value="ovr"),
+            app_commands.Choice(name="Rarity", value="rarity"),
+            app_commands.Choice(name="Card Type", value="type"),
+            app_commands.Choice(name="Catch Date (Newest)", value="date"),
+        ]
+    )
+    async def wager_bulk_add_sub(
+        self,
+        interaction: discord.Interaction,
+        sort_by: str = "ovr",
+        reverse: bool = False,
+        event: str | None = None,
+    ):
+        await self._run_bulk_add(interaction, sort_by=sort_by, reverse=reverse, event=event)
+
+    @app_commands.command(
+        name="wager_bulk_add",
+        description="Add multiple cards at once to your active wager via a list menu",
+    )
+    @app_commands.choices(
+        sort_by=[
+            app_commands.Choice(name="OVR (Highest)", value="ovr"),
+            app_commands.Choice(name="Rarity", value="rarity"),
+            app_commands.Choice(name="Card Type", value="type"),
+            app_commands.Choice(name="Catch Date (Newest)", value="date"),
+        ]
+    )
+    async def wager_bulk_add_top(
+        self,
+        interaction: discord.Interaction,
+        sort_by: str = "ovr",
+        reverse: bool = False,
+        event: str | None = None,
+    ):
+        await self._run_bulk_add(interaction, sort_by=sort_by, reverse=reverse, event=event)
 
     @wager_group.command(name="cancel", description="Cancel your active wager")
     async def cancel(self, interaction: discord.Interaction):
         view = self.active_wagers.get(interaction.user.id)
-        if not view:
-            await interaction.response.send_message(
+        if not view or view.completed:
+            return await interaction.response.send_message(
                 "You are not part of an active wager!", ephemeral=True
             )
-            return
 
-        # Determine who cancelled it for the status message
+        if view._resolving:
+            return await interaction.response.send_message(
+                "Cannot cancel — the shootout is already underway!", ephemeral=True
+            )
+
         view.status = (
             f"🚫 Wager cancelled by {interaction.user.display_name} via command."
         )

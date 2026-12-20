@@ -4,6 +4,11 @@ import typing
 from django.db import models
 from django.db.models.signals import pre_save
 from django.dispatch import receiver
+from django.utils import timezone
+
+
+def utc_today():
+    return timezone.now().date()
 
 
 class TypedModel(models.Model):
@@ -51,6 +56,14 @@ class DiscordUser(TypedModel):
     last_pack_booster = models.DateTimeField(null=True, blank=True)
     has_completed_tutorial = models.BooleanField(default=False)
     last_card_drop = models.DateTimeField(null=True, blank=True)
+    last_logo_drop = models.DateTimeField(null=True, blank=True)
+
+    # Progression: XP & Daily Streak
+    xp = models.PositiveIntegerField(default=0, db_index=True)
+    daily_streak = models.PositiveIntegerField(default=0)
+    longest_daily_streak = models.PositiveIntegerField(default=0)
+    last_streak_date = models.DateField(null=True, blank=True)
+    streak_cycle_id = models.PositiveIntegerField(default=1)
 
     def __str__(self):
         return f"{self.username} ({self.discord_id})"
@@ -136,6 +149,12 @@ class CardTemplate(TypedModel):
     club = models.CharField(max_length=100)
     card_type = models.CharField(max_length=10, choices=CARD_TYPES, default="BASE")
     premium_type = models.CharField(max_length=10, choices=PREMIUM_TYPES, blank=True, null=True, help_text="Backend only classification for Premium cards")
+    is_unobtainable = models.BooleanField(
+        default=False,
+        db_index=True,
+        verbose_name="Out of Packs (Unobtainable)",
+        help_text="If checked, this card cannot appear in packs, wild spawns, or random pools, but existing copies remain tradeable and playable."
+    )
     image_base = models.ImageField(upload_to="card_templates/", blank=True, null=True)
 
     @property
@@ -433,6 +452,8 @@ class PromoCode(TypedModel):
         ("PACK_PREMIUM", "Premium Pack (Icon/Event)"),
         ("PACK_CUSTOM", "Custom / Existing Pack"),
         ("CARD", "Specific Card"),
+        ("LOGO", "Club Logo"),
+        ("MANAGER", "Manager"),
     ]
 
     code = models.CharField(max_length=50, unique=True)
@@ -444,6 +465,20 @@ class PromoCode(TypedModel):
         null=True, 
         blank=True, 
         help_text="Select a specific card if reward type is Specific Card"
+    )
+    reward_logo = models.ForeignKey(
+        "Logo",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        help_text="Select a specific club logo if reward type is Club Logo"
+    )
+    reward_manager = models.ForeignKey(
+        "Manager",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        help_text="Select a specific manager if reward type is Manager"
     )
     reward_pack = models.ForeignKey(
         "Pack",
@@ -663,9 +698,38 @@ class SpawnRate(TypedModel):
         return f"{(self.weight / total) * 100:.1f}%"
 
 
+class GameEvent(TypedModel):
+    """Time-bound in-game event governing Event Pack SBC availability and optional card retirement."""
+    name = models.CharField(max_length=100, unique=True, help_text="Matches CardTemplate.event_name (e.g. 'TOTY 26')")
+    slug = models.SlugField(max_length=60, unique=True)
+    pack = models.ForeignKey(
+        'Pack', on_delete=models.SET_NULL, null=True, blank=True, related_name="events",
+        help_text="Corresponding Event Pack for this event"
+    )
+    start_date = models.DateTimeField(db_index=True)
+    end_date = models.DateTimeField(db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    auto_retire_cards_on_end = models.BooleanField(
+        default=True,
+        help_text="If True, cards with matching event_name are marked Out of Packs once the event ends"
+    )
+
+    @property
+    def is_currently_live(self) -> bool:
+        now = timezone.now()
+        return self.is_active and self.start_date <= now <= self.end_date
+
+    def __str__(self):
+        return f"{self.name} ({'Live' if self.is_currently_live else 'Inactive'})"
+
+
 class SBC(TypedModel):
     name = models.CharField(max_length=100)
     description = models.TextField(blank=True, null=True)
+    event = models.ForeignKey(
+        GameEvent, on_delete=models.SET_NULL, blank=True, null=True, related_name="sbcs",
+        help_text="Optional linked Event — SBC is only available while this event is live"
+    )
     reward_card = models.ForeignKey(
         CardTemplate, on_delete=models.CASCADE, related_name="sbc_rewards",
         blank=True, null=True,
@@ -681,10 +745,29 @@ class SBC(TypedModel):
         help_text="Number of packs to stash as reward"
     )
     is_active = models.BooleanField(default=True)
+    start_date = models.DateTimeField(blank=True, null=True)
     end_date = models.DateTimeField(blank=True, null=True)
+    max_completions_per_user = models.IntegerField(
+        default=0, help_text="0 = unlimited/repeatable while active"
+    )
+    cooldown_hours = models.FloatField(
+        default=0.0, help_text="Optional cooldown between completions in hours (0 = no cooldown)"
+    )
 
     def __str__(self):
         return f"{self.name} (Active: {self.is_active})"
+
+
+class UserSBCCompletion(TypedModel):
+    user = models.ForeignKey(DiscordUser, on_delete=models.CASCADE, related_name="sbc_completions")
+    sbc = models.ForeignKey(SBC, on_delete=models.CASCADE, related_name="completions")
+    completed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["user", "sbc", "-completed_at"])]
+
+    def __str__(self):
+        return f"{self.user.username} completed {self.sbc.name}"
 
 
 class SBCRequirement(TypedModel):
@@ -700,6 +783,10 @@ class SBCRequirement(TypedModel):
         max_length=20, choices=CardTemplate.RARITIES, blank=True, null=True
     )
     required_club = models.CharField(max_length=100, blank=True, null=True)
+    required_event = models.CharField(
+        max_length=255, blank=True, null=True,
+        help_text="Require card from specific event(s), comma-separated (e.g. 'Snowscape' or 'Snowscape, TOTY')"
+    )
     required_position = models.CharField(
         max_length=5, choices=CardTemplate.POSITIONS, blank=True, null=True
     )
@@ -709,7 +796,9 @@ class SBCRequirement(TypedModel):
         if self.specific_template:
             conditions.append(f"Template: {self.specific_template.name} ({self.specific_template.ovr})")
         if self.min_ovr:
-            conditions.append(f"Min OVR: {self.min_ovr}")
+            conditions.append(f"{self.min_ovr}+ OVR")
+        if self.required_event:
+            conditions.append(f"Event: {self.required_event}")
         if self.required_rarity:
             conditions.append(f"Rarity: {self.required_rarity}")
         if self.required_club:
@@ -730,10 +819,26 @@ class Pack(TypedModel):
         default=False,
         help_text="If True, all users automatically receive this pack once every 7 days in their pack wallet"
     )
+    is_event_pack = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="If True, obtainable only via active Event SBC (plus admin commands & message rewards)"
+    )
+    is_player_pick = models.BooleanField(
+        default=False,
+        help_text="If True, opening reveals an animated multi-card Player Pick instead of a single card"
+    )
+    pick_choices = models.PositiveSmallIntegerField(
+        default=3,
+        help_text="Number of cards presented to pick from (e.g. 3 or 4)"
+    )
     
-    CARD_TYPE_CHOICES = [("ANY", "Any")] + CardTemplate.CARD_TYPES
+    CARD_TYPE_CHOICES = [("ANY", "Any"), ("ICON_EVENT", "Icon or Event")] + CardTemplate.CARD_TYPES
     card_type_filter = models.CharField(max_length=20, choices=CARD_TYPE_CHOICES, default="ANY")
-    event_name_filter = models.CharField(max_length=100, blank=True, null=True, help_text="Require specific event name")
+    event_name_filter = models.CharField(
+        max_length=500, blank=True, null=True,
+        help_text="Require specific event(s) — select multiple on the dashboard or separate with commas (e.g. 'Snowscape, TOTY')"
+    )
     min_ovr_filter = models.IntegerField(
         blank=True, null=True,
         help_text="Minimum OVR for cards in this pack (inclusive)"
@@ -749,6 +854,12 @@ class Pack(TypedModel):
         null=True,
         help_text="The category string matching a RateConfig (e.g., PACK, PACK_PREMIUM, or PACK_CUSTOM)"
     )
+
+    def get_event_names(self) -> list[str]:
+        """Returns a cleaned list of configured event names for this pack (supports multi-event packs)."""
+        if not self.event_name_filter:
+            return []
+        return [e.strip() for e in str(self.event_name_filter).split(",") if e.strip()]
 
     def __str__(self):
         return f"{self.name} ({self.code})"
@@ -769,6 +880,21 @@ class UserPack(TypedModel):
 
     def __str__(self):
         return f"{self.user.username} - {self.pack.name} ({self.stash_count})"
+
+
+class PendingPlayerPick(TypedModel):
+    """Persists an active unopened Player Pick so users cannot re-roll by dismissing or timing out."""
+    user = models.ForeignKey(DiscordUser, on_delete=models.CASCADE, related_name="pending_picks")
+    pack = models.ForeignKey(Pack, on_delete=models.CASCADE)
+    offered_cards = models.JSONField(default=list, help_text="List of {template_id, refractor} dicts")
+    created_at = models.DateTimeField(auto_now_add=True)
+    is_claimed = models.BooleanField(default=False, db_index=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["user", "is_claimed"])]
+
+    def __str__(self):
+        return f"{self.user.username} - Pending {self.pack.name} ({'Claimed' if self.is_claimed else 'Open'})"
 
 
 class Season(TypedModel):
@@ -797,17 +923,48 @@ class Referral(TypedModel):
         return f"{self.inviter.username} -> {self.invited_user.username} ({self.status})"
 
 
+class ReferralMilestone(TypedModel):
+    """Dashboard-configurable invite milestone rewards shown in /md invite and awarded on completion."""
+    REWARD_TYPES = [
+        ("INFO_ONLY", "Manual / Ticket Reward (Text Only)"),
+        ("POINTS", "Points (Auto-Grant)"),
+        ("PACK", "Pack / Player Pick (Auto-Grant)"),
+        ("CARD", "Specific Card (Auto-Grant)"),
+        ("LOGO", "Club Logo (Auto-Grant)"),
+        ("MANAGER", "Manager (Auto-Grant)"),
+    ]
+    required_invites = models.PositiveIntegerField(unique=True, help_text="Number of completed invites required (e.g. 1, 3, 5, 10, 25)")
+    reward_label = models.CharField(max_length=150, help_text="Display text shown on /md invite (e.g. 'Rare Card', '2x Event Pack')")
+    reward_type = models.CharField(max_length=20, choices=REWARD_TYPES, default="INFO_ONLY")
+    amount = models.IntegerField(default=1)
+    pack = models.ForeignKey("Pack", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    card = models.ForeignKey("CardTemplate", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    logo = models.ForeignKey("Logo", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    manager = models.ForeignKey("Manager", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["required_invites"]
+
+    def __str__(self):
+        return f"{self.required_invites} Invite(s): {self.reward_label}"
+
+
 class ObjectiveRewardPoolItem(TypedModel):
     REWARD_TYPES = [
         ("POINTS", "Points"),
         ("PACK", "Pack"),
-        ("CARD", "Specific Card")
+        ("CARD", "Specific Card"),
+        ("LOGO", "Club Logo"),
+        ("MANAGER", "Manager"),
     ]
     name = models.CharField(max_length=100)
     reward_type = models.CharField(max_length=20, choices=REWARD_TYPES)
     amount = models.IntegerField(default=1, help_text="Amount of points or packs")
     pack = models.ForeignKey("Pack", on_delete=models.SET_NULL, null=True, blank=True)
     card = models.ForeignKey("CardTemplate", on_delete=models.SET_NULL, null=True, blank=True)
+    logo = models.ForeignKey("Logo", on_delete=models.SET_NULL, null=True, blank=True)
+    manager = models.ForeignKey("Manager", on_delete=models.SET_NULL, null=True, blank=True)
     weight = models.IntegerField(default=10, help_text="Higher weight = more likely to drop")
 
     def __str__(self):
@@ -826,6 +983,7 @@ class DailyObjectiveTemplate(TypedModel):
     objective_type = models.CharField(max_length=20, choices=OBJECTIVE_TYPES)
     target_amount = models.IntegerField(default=1)
     description = models.CharField(max_length=200, help_text="e.g. Play 3 matches")
+    xp_reward = models.PositiveIntegerField(default=100, help_text="Star Pass & Profile XP awarded on claim")
 
     def __str__(self):
         return f"{self.description} ({self.objective_type}: {self.target_amount})"
@@ -834,12 +992,13 @@ class DailyObjectiveTemplate(TypedModel):
 class UserDailyObjective(TypedModel):
     user = models.ForeignKey(DiscordUser, on_delete=models.CASCADE, related_name="daily_objectives")
     template = models.ForeignKey(DailyObjectiveTemplate, on_delete=models.CASCADE)
-    date = models.DateField(auto_now_add=True)
+    date = models.DateField(default=utc_today)
     progress = models.IntegerField(default=0)
     is_claimed = models.BooleanField(default=False)
 
     class Meta:
         unique_together = ("user", "template", "date")
+        indexes = [models.Index(fields=["user", "date"])]
 
     def __str__(self):
         return f"{self.user.username} - {self.template.description} - {self.date}"
@@ -850,12 +1009,16 @@ class WeeklyObjectiveRewardPoolItem(TypedModel):
         ("POINTS", "Points"),
         ("PACK", "Pack"),
         ("CARD", "Specific Card"),
+        ("LOGO", "Club Logo"),
+        ("MANAGER", "Manager"),
     ]
     name = models.CharField(max_length=100)
     reward_type = models.CharField(max_length=20, choices=REWARD_TYPES)
     amount = models.IntegerField(default=1000, help_text="Amount of points or packs")
     pack = models.ForeignKey("Pack", on_delete=models.SET_NULL, null=True, blank=True)
     card = models.ForeignKey("CardTemplate", on_delete=models.SET_NULL, null=True, blank=True)
+    logo = models.ForeignKey("Logo", on_delete=models.SET_NULL, null=True, blank=True)
+    manager = models.ForeignKey("Manager", on_delete=models.SET_NULL, null=True, blank=True)
     weight = models.IntegerField(default=10, help_text="Higher weight = more likely to drop")
 
     def __str__(self):
@@ -872,11 +1035,16 @@ class WeeklyObjectiveTemplate(TypedModel):
         ("POINTS", "Specific Points"),
         ("PACK", "Specific Pack"),
         ("CARD", "Specific Card"),
+        ("LOGO", "Specific Club Logo"),
+        ("MANAGER", "Specific Manager"),
     ]
     reward_type = models.CharField(max_length=20, choices=REWARD_CHOICES, default="DEFAULT_POOL")
     reward_amount = models.IntegerField(default=500, help_text="Points amount or number of packs if specified")
     reward_pack = models.ForeignKey("Pack", on_delete=models.SET_NULL, null=True, blank=True, help_text="Specific pack reward (optional)")
     reward_card = models.ForeignKey("CardTemplate", on_delete=models.SET_NULL, null=True, blank=True, help_text="Specific card reward (optional)")
+    reward_logo = models.ForeignKey("Logo", on_delete=models.SET_NULL, null=True, blank=True, help_text="Specific club logo reward (optional)")
+    reward_manager = models.ForeignKey("Manager", on_delete=models.SET_NULL, null=True, blank=True, help_text="Specific manager reward (optional)")
+    xp_reward = models.PositiveIntegerField(default=300, help_text="Star Pass & Profile XP awarded on claim")
 
     def __str__(self):
         return f"{self.description} ({self.objective_type}: {self.target_amount})"
@@ -891,6 +1059,7 @@ class UserWeeklyObjective(TypedModel):
 
     class Meta:
         unique_together = ("user", "template", "week_start")
+        indexes = [models.Index(fields=["user", "week_start"])]
 
     def __str__(self):
         return f"{self.user.username} - {self.template.description} - Week {self.week_start}"
@@ -898,6 +1067,17 @@ class UserWeeklyObjective(TypedModel):
 
 class SimSeason(TypedModel):
     name = models.CharField(max_length=100)
+    started_by_user_id = models.BigIntegerField(
+        null=True,
+        blank=True,
+        help_text="User ID (Discord ID or Panel User ID) of the person who started this season"
+    )
+    started_by_username = models.CharField(
+        max_length=100,
+        null=True,
+        blank=True,
+        help_text="Username of the person who started this season"
+    )
     start_date = models.DateTimeField(auto_now_add=True)
     end_date = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
@@ -916,9 +1096,237 @@ class SimSeasonPlayer(TypedModel):
 
     class Meta:
         unique_together = ("season", "user")
+        indexes = [models.Index(fields=["season", "-trophies"])]
 
     def __str__(self):
         return f"{self.user.username} - {self.season.name} ({self.trophies} Trophies)"
+
+
+class UserCardSimStats(TypedModel):
+    """Career Quick Sim statistics for an individual owned UserCard."""
+    user_card = models.OneToOneField(UserCard, on_delete=models.CASCADE, related_name="sim_stats")
+    matches_played = models.PositiveIntegerField(default=0)
+    wins = models.PositiveIntegerField(default=0)
+    draws = models.PositiveIntegerField(default=0)
+    losses = models.PositiveIntegerField(default=0)
+    goals = models.PositiveIntegerField(default=0, db_index=True)
+    assists = models.PositiveIntegerField(default=0, db_index=True)
+    shots = models.PositiveIntegerField(default=0)
+    shots_on_target = models.PositiveIntegerField(default=0)
+    saves = models.PositiveIntegerField(default=0, db_index=True)
+    goals_conceded = models.PositiveIntegerField(default=0)
+    clean_sheets = models.PositiveIntegerField(default=0)
+    yellow_cards = models.PositiveIntegerField(default=0)
+    red_cards = models.PositiveIntegerField(default=0)
+    motm_awards = models.PositiveIntegerField(default=0, db_index=True)
+    penalties_scored = models.PositiveIntegerField(default=0)
+    penalties_saved = models.PositiveIntegerField(default=0)
+    rating_sum = models.FloatField(default=0.0)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["-goals"]),
+            models.Index(fields=["-assists"]),
+            models.Index(fields=["-saves"]),
+            models.Index(fields=["-motm_awards"]),
+        ]
+
+    @property
+    def avg_rating(self) -> float:
+        return round(self.rating_sum / self.matches_played, 2) if self.matches_played > 0 else 0.0
+
+    def __str__(self):
+        return f"SimStats: {self.user_card.template.name} (#{self.user_card.card_id}) - {self.goals}G {self.assists}A"
+
+
+class SimMatchRecord(TypedModel):
+    """Completed Quick Sim match audit & summary record."""
+    season = models.ForeignKey(SimSeason, on_delete=models.SET_NULL, null=True, blank=True, related_name="matches")
+    home_user = models.ForeignKey(DiscordUser, on_delete=models.CASCADE, related_name="sim_matches_home")
+    away_user = models.ForeignKey(DiscordUser, on_delete=models.CASCADE, related_name="sim_matches_away")
+    home_score = models.PositiveSmallIntegerField(default=0)
+    away_score = models.PositiveSmallIntegerField(default=0)
+    pen_home_score = models.PositiveSmallIntegerField(null=True, blank=True)
+    pen_away_score = models.PositiveSmallIntegerField(null=True, blank=True)
+    winner = models.ForeignKey(DiscordUser, on_delete=models.SET_NULL, null=True, blank=True, related_name="sim_matches_won")
+    motm_card = models.ForeignKey(UserCard, on_delete=models.SET_NULL, null=True, blank=True, related_name="motm_matches")
+    motm_rating = models.FloatField(null=True, blank=True)
+    played_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    def __str__(self):
+        pen = f" ({self.pen_home_score}-{self.pen_away_score} pens)" if self.pen_home_score is not None else ""
+        return f"{self.home_user.username} {self.home_score}-{self.away_score}{pen} {self.away_user.username}"
+
+
+class StarPassSeason(TypedModel):
+    """FC-style Star Pass season with XP progression tiers."""
+    name = models.CharField(max_length=100)
+    is_active = models.BooleanField(default=True, db_index=True)
+    start_date = models.DateTimeField(auto_now_add=True)
+    end_date = models.DateTimeField(null=True, blank=True)
+    started_by_user_id = models.BigIntegerField(null=True, blank=True)
+    started_by_username = models.CharField(max_length=100, null=True, blank=True)
+
+    def __str__(self):
+        return f"{self.name} ({'Active' if self.is_active else 'Ended'})"
+
+
+class StarPassTier(TypedModel):
+    REWARD_TYPES = [
+        ("NONE", "None"),
+        ("POINTS", "Points"),
+        ("PACK", "Pack / Player Pick"),
+        ("CARD", "Specific Card"),
+        ("LOGO", "Club Logo"),
+        ("MANAGER", "Manager"),
+    ]
+    season = models.ForeignKey(StarPassSeason, on_delete=models.CASCADE, related_name="tiers")
+    level = models.PositiveIntegerField()
+    required_xp = models.PositiveIntegerField(help_text="Cumulative seasonal XP required to unlock this level")
+
+    free_reward_type = models.CharField(max_length=20, choices=REWARD_TYPES, default="POINTS")
+    free_amount = models.IntegerField(default=500)
+    free_pack = models.ForeignKey(Pack, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    free_card = models.ForeignKey(CardTemplate, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    free_logo = models.ForeignKey("Logo", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    free_manager = models.ForeignKey("Manager", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+
+    premium_reward_type = models.CharField(max_length=20, choices=REWARD_TYPES, default="NONE")
+    premium_amount = models.IntegerField(default=1)
+    premium_pack = models.ForeignKey(Pack, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    premium_card = models.ForeignKey(CardTemplate, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    premium_logo = models.ForeignKey("Logo", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    premium_manager = models.ForeignKey("Manager", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+
+    class Meta:
+        unique_together = ("season", "level")
+        ordering = ["level"]
+
+    def __str__(self):
+        return f"{self.season.name} - Lv.{self.level} ({self.required_xp} XP)"
+
+
+class UserStarPass(TypedModel):
+    season = models.ForeignKey(StarPassSeason, on_delete=models.CASCADE, related_name="participants")
+    user = models.ForeignKey(DiscordUser, on_delete=models.CASCADE, related_name="star_passes")
+    xp = models.PositiveIntegerField(default=0)
+    has_premium_pass = models.BooleanField(default=False)
+
+    class Meta:
+        unique_together = ("season", "user")
+        indexes = [models.Index(fields=["season", "-xp", "user"])]
+
+    def __str__(self):
+        return f"{self.user.username} - {self.season.name} ({self.xp} XP)"
+
+
+class UserStarPassClaim(TypedModel):
+    TRACK_CHOICES = [("FREE", "Free"), ("PREMIUM", "Premium")]
+    user_pass = models.ForeignKey(UserStarPass, on_delete=models.CASCADE, related_name="claims")
+    tier = models.ForeignKey(StarPassTier, on_delete=models.CASCADE)
+    track = models.CharField(max_length=10, choices=TRACK_CHOICES, default="FREE")
+    claimed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("user_pass", "tier", "track")
+
+    def __str__(self):
+        return f"{self.user_pass.user.username} claimed Lv.{self.tier.level} ({self.track})"
+
+
+class StreakRewardMilestone(TypedModel):
+    """Guaranteed daily streak milestone rewards (e.g. Day 3, Day 7, Day 15 — repeats every 15 days)."""
+    REWARD_TYPES = [
+        ("POINTS", "Points"),
+        ("PACK", "Pack / Player Pick"),
+        ("CARD", "Specific Card"),
+        ("LOGO", "Club Logo"),
+        ("MANAGER", "Manager"),
+    ]
+    day_number = models.PositiveIntegerField(unique=True, help_text="Cycle day (e.g. 3, 7, 15)")
+    name = models.CharField(max_length=100)
+    reward_type = models.CharField(max_length=20, choices=REWARD_TYPES, default="POINTS")
+    amount = models.IntegerField(default=1000)
+    pack = models.ForeignKey(Pack, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    card = models.ForeignKey(CardTemplate, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    logo = models.ForeignKey("Logo", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    manager = models.ForeignKey("Manager", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    xp_bonus = models.PositiveIntegerField(default=150)
+
+    class Meta:
+        ordering = ["day_number"]
+
+    def __str__(self):
+        return f"Day {self.day_number}: {self.name}"
+
+
+class SimTrophyMilestone(TypedModel):
+    """Dashboard-configurable ELO / Trophy grind milestones with automatic inbox rewards."""
+    REWARD_TYPES = [
+        ("POINTS", "Points"),
+        ("PACK", "Pack / Player Pick"),
+        ("CARD", "Specific Card"),
+        ("LOGO", "Club Logo"),
+        ("MANAGER", "Manager"),
+    ]
+    season = models.ForeignKey(
+        SimSeason, on_delete=models.CASCADE, null=True, blank=True, related_name="trophy_milestones",
+        help_text="Leave blank to apply to ALL Quick Sim seasons automatically"
+    )
+    required_trophies = models.PositiveIntegerField(db_index=True, help_text="Trophy / cup threshold (e.g. 1100, 1200, 1350)")
+    name = models.CharField(max_length=100, help_text="e.g. 'Division III Promotion — 1100 Cups'")
+    reward_type = models.CharField(max_length=20, choices=REWARD_TYPES, default="POINTS")
+    amount = models.IntegerField(default=1000)
+    pack = models.ForeignKey(Pack, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    card = models.ForeignKey(CardTemplate, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    logo = models.ForeignKey("Logo", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    manager = models.ForeignKey("Manager", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["required_trophies"]
+
+    def __str__(self):
+        scope = self.season.name if self.season_id else "All Seasons"
+        return f"{self.required_trophies} 🏆 — {self.name} ({scope})"
+
+
+class UserSimTrophyMilestoneClaim(TypedModel):
+    user = models.ForeignKey(DiscordUser, on_delete=models.CASCADE, related_name="sim_milestone_claims")
+    season = models.ForeignKey(SimSeason, on_delete=models.CASCADE, related_name="milestone_claims")
+    milestone = models.ForeignKey(SimTrophyMilestone, on_delete=models.CASCADE)
+    claimed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("user", "season", "milestone")
+
+    def __str__(self):
+        return f"{self.user.username} claimed {self.milestone.required_trophies}🏆 ({self.season.name})"
+
+
+class TopGGVoteLog(TypedModel):
+    """Audit log of Top.gg vote webhook callbacks."""
+    user = models.ForeignKey(DiscordUser, on_delete=models.CASCADE, related_name="topgg_votes")
+    is_weekend = models.BooleanField(default=False)
+    packs_granted = models.PositiveSmallIntegerField(default=1)
+    points_granted = models.IntegerField(default=250)
+    voted_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    def __str__(self):
+        return f"{self.user.username} voted on Top.gg ({'Weekend 2x' if self.is_weekend else 'Standard'})"
+
+
+class UserStreakClaim(TypedModel):
+    user = models.ForeignKey(DiscordUser, on_delete=models.CASCADE, related_name="streak_claims")
+    milestone = models.ForeignKey(StreakRewardMilestone, on_delete=models.CASCADE)
+    cycle_id = models.PositiveIntegerField(default=1)
+    claimed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("user", "milestone", "cycle_id")
+
+    def __str__(self):
+        return f"{self.user.username} claimed Day {self.milestone.day_number} (Cycle {self.cycle_id})"
 
 
 class TradeObjectiveLog(TypedModel):

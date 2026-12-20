@@ -156,21 +156,13 @@ class InfoCog(commands.Cog, name="Info"):
         except discord.Forbidden:
             await interaction.response.send_message("I couldn't send you a DM. Please check your privacy settings!\n\n" + message_content, ephemeral=True)
 
-    # ── /favorite & /favourite ───────────────────────────────
+    # ── /favorite & /lock ────────────────────────────────────
     @app_commands.command(
         name="favorite",
         description="Show your favorite cards (max 10) or toggle a card as favorite",
     )
     @app_commands.describe(card_id="Card ID to toggle as favorite (optional - leave empty to view list)")
     async def favorite(self, interaction: discord.Interaction, card_id: str | None = None):
-        await self._handle_favorite(interaction, card_id)
-
-    @app_commands.command(
-        name="favourite",
-        description="Show your favourite cards (max 10) or toggle a card as favourite",
-    )
-    @app_commands.describe(card_id="Card ID to toggle as favourite (optional - leave empty to view list)")
-    async def favourite(self, interaction: discord.Interaction, card_id: str | None = None):
         await self._handle_favorite(interaction, card_id)
 
     @app_commands.command(
@@ -282,18 +274,18 @@ class InfoCog(commands.Cog, name="Info"):
 
         @sync_to_async
         def get_completion():
+            from core.models import Logo, Manager, UserOwnedLogo, UserOwnedManager
+            from django.db.models import Count
+
             total = CardTemplate.objects.count()
             if total == 0:
-                return 0, 0, {}
+                return set(), 0, {}, (0, 0), (0, 0), (0, 0)
 
             owned_ids = set(
                 UserCard.objects.filter(owner=user)
                 .values_list("template_id", flat=True)
                 .distinct()
             )
-
-            # Per card-type breakdown
-            from django.db.models import Count
 
             types = dict(
                 CardTemplate.objects.values_list("card_type")
@@ -310,9 +302,40 @@ class InfoCog(commands.Cog, name="Info"):
                 )
                 owned_by_type[ct] = (ct_owned, ct_total)
 
-            return owned_ids, total, owned_by_type
+            unob_total = CardTemplate.objects.filter(is_unobtainable=True).count()
+            unob_owned = (
+                UserCard.objects.filter(owner=user, template__is_unobtainable=True)
+                .values("template_id")
+                .distinct()
+                .count()
+            )
 
-        owned_ids, total, by_type = await get_completion()
+            logos_total = Logo.objects.count()
+            logos_owned = (
+                UserOwnedLogo.objects.filter(user=user)
+                .values("logo_id")
+                .distinct()
+                .count()
+            )
+
+            mgrs_total = Manager.objects.count()
+            mgrs_owned = (
+                UserOwnedManager.objects.filter(user=user)
+                .values("manager_id")
+                .distinct()
+                .count()
+            )
+
+            return (
+                owned_ids,
+                total,
+                owned_by_type,
+                (unob_owned, unob_total),
+                (logos_owned, logos_total),
+                (mgrs_owned, mgrs_total),
+            )
+
+        owned_ids, total, by_type, unob_stats, logo_stats, mgr_stats = await get_completion()
         owned = len(owned_ids)
 
         if total == 0:
@@ -348,10 +371,27 @@ class InfoCog(commands.Cog, name="Info"):
                 ct_owned, ct_total = by_type[ct]
                 ct_pct = (ct_owned / ct_total * 100) if ct_total > 0 else 0
                 breakdown.append(f"**{label}**: {ct_owned}/{ct_total} ({ct_pct:.0f}%)")
+        if unob_stats[1] > 0:
+            u_pct = (unob_stats[0] / unob_stats[1]) * 100
+            breakdown.append(f"🚫 **Out of Packs (Unobs)**: {unob_stats[0]}/{unob_stats[1]} ({u_pct:.0f}%)")
         if breakdown:
             embed.add_field(
                 name="Breakdown by Type",
                 value="\n".join(breakdown),
+                inline=False,
+            )
+
+        extra_lines = []
+        if logo_stats[1] > 0:
+            l_pct = (logo_stats[0] / logo_stats[1]) * 100
+            extra_lines.append(f"🛡️ **Club Logos**: {logo_stats[0]}/{logo_stats[1]} ({l_pct:.1f}%)")
+        if mgr_stats[1] > 0:
+            m_pct = (mgr_stats[0] / mgr_stats[1]) * 100
+            extra_lines.append(f"👔 **Managers**: {mgr_stats[0]}/{mgr_stats[1]} ({m_pct:.1f}%)")
+        if extra_lines:
+            embed.add_field(
+                name="Club Crests & Managers",
+                value="\n".join(extra_lines),
                 inline=False,
             )
 
@@ -367,11 +407,12 @@ class InfoCog(commands.Cog, name="Info"):
                 lines = [f"Missing Cards for {interaction.user.name} (Sorted by OVR)\n"]
                 for c in missing_cards:
                     event_str = f" [{c.event_name}]" if c.event_name else ""
-                    lines.append(f"{c.ovr} OVR | {c.name}{event_str} | {c.rarity}")
+                    unob_str = " [OUT OF PACKS]" if getattr(c, "is_unobtainable", False) else ""
+                    lines.append(f"{c.ovr} OVR | {c.name}{event_str} | {c.rarity}{unob_str}")
                 
                 import io
                 file_bytes = io.BytesIO("\n".join(lines).encode("utf-8"))
-                missing_file = discord.File(fp=file_bytes, filename=f"missing_cards_{interaction.user.name}.txt")
+                missing_file = discord.File(fp=file_bytes, filename=f"missing_cards_{interaction.user.id}.txt")
                 await interaction.response.send_message(embed=embed, file=missing_file)
             else:
                 await interaction.response.send_message(content="You have collected all cards!", embed=embed)

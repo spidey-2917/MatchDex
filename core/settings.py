@@ -49,21 +49,30 @@ class Settings:
     # ── Rarity ───────────────────────────────────────────────
     rarity_weights: dict[str, float] = field(
         default_factory=lambda: {
-            "Common I": 0.3,
-            "Common II": 0.25,
-            "Common III": 0.15,
-            "Uncommon I": 0.1,
-            "Uncommon II": 0.06,
-            "Uncommon III": 0.04,
-            "Rare I": 0.04,
-            "Rare II": 0.025,
-            "Rare III": 0.015,
-            "Epic I": 0.007,
-            "Epic II": 0.005,
-            "Epic III": 0.003,
-            "Legendary I": 0.0025,
-            "Legendary II": 0.0020,
-            "Legendary III": 0.0005,
+            "Common I": 11.0,
+            "Common II": 10.5,
+            "Common III": 8.5,
+            "Uncommon I": 8.4,
+            "Uncommon II": 8.35,
+            "Uncommon III": 8.25,
+            "Rare I": 7.0,
+            "Rare II": 6.7,
+            "Rare III": 6.3,
+            "Elite I": 5.0,
+            "Elite II": 4.7,
+            "Elite III": 4.3,
+            "Epic I": 2.5,
+            "Epic II": 2.0,
+            "Epic III": 1.5,
+            "Legendary I": 1.4,
+            "Legendary II": 1.35,
+            "Legendary III": 1.25,
+            "Mythic I": 0.4,
+            "Mythic II": 0.3,
+            "Mythic III": 0.2,
+            "Ultimate I": 0.06,
+            "Ultimate II": 0.03,
+            "Ultimate III": 0.01,
         }
     )
 
@@ -96,6 +105,7 @@ class Settings:
             "core.bot_logic.WagerCog",
             "core.bot_logic.SBCCog",
             "core.bot_logic.ObjectivesCog",
+            "core.bot_logic.LeaderboardCog",
         ]
     )
 
@@ -134,8 +144,12 @@ def read_settings(path: Optional[Path] = None):
     settings.privacy_policy = content.get("privacy-policy", settings.privacy_policy)
 
     admin = content.get("admin", {})
-    settings.admin_guild_ids = admin.get("guild-ids") or []
-    settings.co_admins = admin.get("co-admins") or []
+    settings.admin_guild_ids = [
+        int(g) for g in (admin.get("guild-ids") or []) if str(g).strip().isdigit()
+    ]
+    settings.co_admins = [
+        int(u) for u in (admin.get("co-admins") or []) if str(u).strip().isdigit()
+    ]
 
     spawn = content.get("spawn", {})
     chance = spawn.get("chance-range", list(settings.spawn_chance_range))

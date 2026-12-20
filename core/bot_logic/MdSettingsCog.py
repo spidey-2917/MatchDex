@@ -32,12 +32,11 @@ class ConfirmDeleteView(discord.ui.View):
                 "You don't have an account registered.", ephemeral=True
             )
 
-        from core.models import UserCard, Lineup, FavouriteCard, PromoCodeRedemption
-        # Delete related data but keep the DiscordUser to preserve cooldowns
+        from core.models import UserCard, Lineup, FavouriteCard
+        # Delete related gameplay data while preserving DiscordUser cooldowns & PromoCodeRedemption history
         await UserCard.objects.filter(owner=user).adelete()
         await Lineup.objects.filter(owner=user).adelete()
         await FavouriteCard.objects.filter(owner=user).adelete()
-        await PromoCodeRedemption.objects.filter(user=user).adelete()
 
         # Reset profile stats
         user.points = 0
@@ -63,35 +62,53 @@ class ConfirmGiftView(discord.ui.View):
         self.sender_id = sender_id
         self.recipient = recipient
         self.card = card
+        self._processing = False
 
     @discord.ui.button(label="Confirm Gift", style=discord.ButtonStyle.success)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.sender_id:
             return await interaction.response.send_message("Only the sender can confirm this.", ephemeral=True)
+        if self._processing:
+            return await interaction.response.send_message("Already processing…", ephemeral=True)
+        self._processing = True
 
-        # Double check ownership right before transfer
-        self.card = await UserCard.objects.select_related("template").aget(id=self.card.id)
-        if self.card.owner_id != self.sender_id:
+        from django.db import transaction
+        from core.models import FavouriteCard
+
+        @sync_to_async
+        def atomic_gift():
+            with transaction.atomic():
+                uc = UserCard.objects.select_for_update().select_related("template").filter(id=self.card.id).first()
+                if not uc or uc.owner_id != self.sender_id:
+                    return None
+                target_user, _ = DiscordUser.objects.get_or_create(
+                    discord_id=self.recipient.id, defaults={"username": self.recipient.name}
+                )
+                sender_user = DiscordUser.objects.select_for_update().get(discord_id=self.sender_id)
+                target_locked = DiscordUser.objects.select_for_update().get(discord_id=target_user.discord_id)
+                uc.owner = target_locked
+                uc.traded_by = sender_user
+                uc.save(update_fields=["owner", "traded_by"])
+                FavouriteCard.objects.filter(owner=sender_user, card=uc).delete()
+                sender_user.cards_collected = max(0, sender_user.cards_collected - 1)
+                target_locked.cards_collected += 1
+                sender_user.save(update_fields=["cards_collected"])
+                target_locked.save(update_fields=["cards_collected"])
+                return uc
+
+        transferred = await atomic_gift()
+        if not transferred:
+            self._processing = False
             return await interaction.response.send_message("You no longer own this card!", ephemeral=True)
+        self.card = transferred
 
-        # Transfer
-        target_user, _ = await DiscordUser.objects.aget_or_create(
-            discord_id=self.recipient.id, defaults={"username": self.recipient.name}
-        )
-        sender_user = await DiscordUser.objects.aget(discord_id=self.sender_id)
-        
-        self.card.owner = target_user
-        self.card.traded_by = sender_user
-        await self.card.asave()
-
-        # Clear from sender's lineups
         await clear_card_from_lineups(self.card.id)
 
         for child in self.children:
             child.disabled = True
         
         await interaction.response.edit_message(
-            content=f"🎁 Gift confirmed!",
+            content="🎁 Gift confirmed!",
             view=self
         )
 
@@ -117,24 +134,45 @@ class ReceiverApprovalView(discord.ui.View):
         self.sender_id = sender_id
         self.recipient = recipient
         self.card = card
+        self._processing = False
 
     @discord.ui.button(label="Accept Gift", style=discord.ButtonStyle.success)
     async def accept(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.recipient.id:
             return await interaction.response.send_message("Only the recipient can accept this.", ephemeral=True)
+        if self._processing:
+            return await interaction.response.send_message("Already processing…", ephemeral=True)
+        self._processing = True
 
-        self.card = await UserCard.objects.select_related("template").aget(id=self.card.id)
-        if self.card.owner_id != self.sender_id:
+        from django.db import transaction
+        from core.models import FavouriteCard
+
+        @sync_to_async
+        def atomic_accept():
+            with transaction.atomic():
+                uc = UserCard.objects.select_for_update().select_related("template").filter(id=self.card.id).first()
+                if not uc or uc.owner_id != self.sender_id:
+                    return None
+                target_user, _ = DiscordUser.objects.get_or_create(
+                    discord_id=self.recipient.id, defaults={"username": self.recipient.name}
+                )
+                sender_user = DiscordUser.objects.select_for_update().get(discord_id=self.sender_id)
+                target_locked = DiscordUser.objects.select_for_update().get(discord_id=target_user.discord_id)
+                uc.owner = target_locked
+                uc.traded_by = sender_user
+                uc.save(update_fields=["owner", "traded_by"])
+                FavouriteCard.objects.filter(owner=sender_user, card=uc).delete()
+                sender_user.cards_collected = max(0, sender_user.cards_collected - 1)
+                target_locked.cards_collected += 1
+                sender_user.save(update_fields=["cards_collected"])
+                target_locked.save(update_fields=["cards_collected"])
+                return uc
+
+        transferred = await atomic_accept()
+        if not transferred:
+            self._processing = False
             return await interaction.response.send_message("The sender no longer owns this card!", ephemeral=True)
-
-        target_user, _ = await DiscordUser.objects.aget_or_create(
-            discord_id=self.recipient.id, defaults={"username": self.recipient.name}
-        )
-        sender_user = await DiscordUser.objects.aget(discord_id=self.sender_id)
-        
-        self.card.owner = target_user
-        self.card.traded_by = sender_user
-        await self.card.asave()
+        self.card = transferred
 
         await clear_card_from_lineups(self.card.id)
 
@@ -193,6 +231,102 @@ class FriendRequestView(discord.ui.View):
             
         await interaction.response.edit_message(content=f"❌ {self.target.mention} declined the friend request.", view=None)
         self.stop()
+def _format_card_details(user_card, template, interaction, sim_stats=None) -> str:
+    """Shared formatter for /md show and SettingsCardSelect, including Out-of-Packs badge & Sim Career Stats."""
+    unob_str = "\n🚫 **Status:** Out of Packs (Unobtainable — Tradeable)" if getattr(template, "is_unobtainable", False) else ""
+
+    if not user_card:
+        atk_str = f"ATK: {template.attack_stat}"
+        if template.attack_boost_pct > 0:
+            atk_str += f" (+{template.attack_boost_pct}%)"
+        def_str = f"DEF: {template.defence_stat}"
+        if template.defence_boost_pct > 0:
+            def_str += f" (+{template.defence_boost_pct}%)"
+        return (
+            f"Player: **{template.display_name}**\n"
+            f"Rarity: **{template.rarity}**{unob_str}\n\n"
+            f"{atk_str}\n"
+            f"{def_str}"
+        )
+
+    refractor = getattr(user_card, "refractor", "NONE")
+    tier_boost = 0
+    tier_str = ""
+    ref_str = ""
+    tier = getattr(user_card, "upgrade_tier", "NONE")
+    if tier == "SILVER":
+        tier_boost = 5
+        tier_str = "\nUpgrade Tier: 🥈 Silver (+5% ATK & DEF)"
+    elif tier == "GOLD":
+        tier_boost = 10
+        tier_str = "\nUpgrade Tier: 🥇 Gold (+10% ATK & DEF)"
+    elif tier == "DIAMOND":
+        tier_boost = 25
+        tier_str = "\nUpgrade Tier: 💎 Diamond (+25% ATK & DEF)"
+
+    if refractor != "NONE":
+        ref_choices = dict(UserCard.REFRACTOR_CHOICES)
+        ref_label = ref_choices.get(refractor, refractor)
+        ref_str = f"\nRefractor Edition: ✨ **{ref_label}**"
+
+    caught_str = f"Caught on {discord.utils.format_dt(user_card.caught_at, 'f')} ({discord.utils.format_dt(user_card.caught_at, 'R')})."
+
+    traded_by_str = ""
+    if user_card.traded_by:
+        trader_name = user_card.traded_by.username or str(user_card.traded_by.discord_id)
+        if interaction.guild:
+            member = interaction.guild.get_member(user_card.traded_by.discord_id)
+            if member:
+                trader_name = member.display_name
+        traded_by_str = f"\nTraded by: {trader_name}"
+
+    atk_boost = getattr(template, "attack_boost_pct", 0) or 0
+    def_boost = getattr(template, "defence_boost_pct", 0) or 0
+    total_atk_pct = atk_boost + tier_boost
+    total_def_pct = def_boost + tier_boost
+
+    atk_val = template.attack_stat
+    if total_atk_pct > 0:
+        boosted_atk = int(atk_val * (1 + total_atk_pct / 100.0))
+        atk_str = f"ATK: {atk_val} (+{total_atk_pct}% -> **{boosted_atk}**)"
+    else:
+        atk_str = f"ATK: {atk_val}"
+
+    def_val = template.defence_stat
+    if total_def_pct > 0:
+        boosted_def = int(def_val * (1 + total_def_pct / 100.0))
+        def_str = f"DEF: {def_val} (+{total_def_pct}% -> **{boosted_def}**)"
+    else:
+        def_str = f"DEF: {def_val}"
+
+    sim_block = ""
+    if sim_stats and sim_stats.matches_played > 0:
+        gk_part = (
+            f" | Saves: **{sim_stats.saves}** | CS: **{sim_stats.clean_sheets}**"
+            if template.position == "GK"
+            else ""
+        )
+        pen_part = ""
+        if sim_stats.penalties_scored > 0 or sim_stats.penalties_saved > 0:
+            pen_part = f"\n🎯 Shootouts: **{sim_stats.penalties_scored}** Pen G | **{sim_stats.penalties_saved}** Pen Saves"
+        sim_block = (
+            f"\n\n📊 **Sim Career Stats:**\n"
+            f"Apps: **{sim_stats.matches_played}** ({sim_stats.wins}W-{sim_stats.draws}D-{sim_stats.losses}L) | "
+            f"Avg Rating: **{sim_stats.avg_rating:.2f} ★** | MOTM: **{sim_stats.motm_awards}**\n"
+            f"⚽ Goals: **{sim_stats.goals}** | 🅰️ Assists: **{sim_stats.assists}** | "
+            f"Shots (OT): **{sim_stats.shots} ({sim_stats.shots_on_target})**{gk_part}"
+            f"{pen_part}"
+        )
+
+    return (
+        f"Player: **{template.display_name}** | #{user_card.card_id}\n"
+        f"Rarity: **{template.rarity}**{ref_str}{tier_str}{unob_str}\n"
+        f"{caught_str}{traded_by_str}\n\n"
+        f"{atk_str}\n"
+        f"{def_str}{sim_block}"
+    )
+
+
 class MdSettingsCog(commands.Cog, name="Settings"):
     def __init__(self, bot):
         self.bot = bot
@@ -333,28 +467,26 @@ class MdSettingsCog(commands.Cog, name="Settings"):
 
         @sync_to_async
         def find_card():
+            from core.models import UserCardSimStats
             # 1. Try finding by unique UserCard ID
             uc = (
                 UserCard.objects.filter(card_id__iexact=identifier, owner__discord_id=interaction.user.id)
                 .select_related("template", "owner", "traded_by")
                 .first()
             )
-            if uc:
-                return uc, uc.template
+            if not uc:
+                uc = (
+                    UserCard.objects.filter(owner__discord_id=interaction.user.id)
+                    .filter(Q(template__name__iexact=identifier) | Q(template__name__icontains=identifier))
+                    .select_related("template", "owner", "traded_by")
+                    .first()
+                )
+            if not uc:
+                return None, None, None
+            sim_stats = UserCardSimStats.objects.filter(user_card=uc).first()
+            return uc, uc.template, sim_stats
 
-            # 2. Try finding by Template name within user's inventory
-            uc_by_name = (
-                UserCard.objects.filter(owner__discord_id=interaction.user.id)
-                .filter(Q(template__name__iexact=identifier) | Q(template__name__icontains=identifier))
-                .select_related("template", "owner", "traded_by")
-                .first()
-            )
-            if uc_by_name:
-                return uc_by_name, uc_by_name.template
-                
-            return None, None
-
-        user_card, template = await find_card()
+        user_card, template, sim_stats = await find_card()
         if not template:
             await interaction.followup.send(
                 f"Could not find any card matching **{identifier}** in your inventory.",
@@ -364,80 +496,10 @@ class MdSettingsCog(commands.Cog, name="Settings"):
 
         refractor = getattr(user_card, "refractor", "NONE") if user_card else "NONE"
         image_buffer = await asyncio.to_thread(generate_card_image, user_card or template, refractor)
-        file = discord.File(fp=image_buffer, filename=f"{template.name}.png")
+        fname = f"card_{user_card.id if user_card else template.id}.png"
+        file = discord.File(fp=image_buffer, filename=fname)
 
-        tier_boost = 0
-        tier_str = ""
-        ref_str = ""
-        if user_card:
-            tier = getattr(user_card, "upgrade_tier", "NONE")
-            if tier == "SILVER":
-                tier_boost = 5
-                tier_str = "\nUpgrade Tier: 🥈 Silver (+5% ATK & DEF)"
-            elif tier == "GOLD":
-                tier_boost = 10
-                tier_str = "\nUpgrade Tier: 🥇 Gold (+10% ATK & DEF)"
-            elif tier == "DIAMOND":
-                tier_boost = 25
-                tier_str = "\nUpgrade Tier: 💎 Diamond (+25% ATK & DEF)"
-
-            if refractor != "NONE":
-                ref_choices = dict(UserCard.REFRACTOR_CHOICES)
-                ref_label = ref_choices.get(refractor, refractor)
-                ref_str = f"\nRefractor Edition: ✨ **{ref_label}**"
-
-            caught_str = f"Caught on {discord.utils.format_dt(user_card.caught_at, 'f')} ({discord.utils.format_dt(user_card.caught_at, 'R')})."
-            
-            # Build traded_by line
-            traded_by_str = ""
-            if user_card.traded_by:
-                trader_name = user_card.traded_by.username or str(user_card.traded_by.discord_id)
-                if interaction.guild:
-                    member = interaction.guild.get_member(user_card.traded_by.discord_id)
-                    if member:
-                        trader_name = member.display_name
-                traded_by_str = f"\nTraded by: {trader_name}"
-            
-            total_atk_pct = template.attack_boost_pct + tier_boost
-            total_def_pct = template.defence_boost_pct + tier_boost
-
-            atk_val = template.attack_stat
-            if total_atk_pct > 0:
-                boosted_atk = int(atk_val * (1 + total_atk_pct / 100.0))
-                atk_str = f"ATK: {atk_val} (+{total_atk_pct}% -> **{boosted_atk}**)"
-            else:
-                atk_str = f"ATK: {atk_val}"
-
-            def_val = template.defence_stat
-            if total_def_pct > 0:
-                boosted_def = int(def_val * (1 + total_def_pct / 100.0))
-                def_str = f"DEF: {def_val} (+{total_def_pct}% -> **{boosted_def}**)"
-            else:
-                def_str = f"DEF: {def_val}"
-                
-            content = (
-                f"Player: **{template.display_name}** | #{user_card.card_id}\n"
-                f"Rarity: **{template.rarity}**{ref_str}{tier_str}\n"
-                f"{caught_str}{traded_by_str}\n\n"
-                f"{atk_str}\n"
-                f"{def_str}"
-            )
-        else:
-            atk_str = f"ATK: {template.attack_stat}"
-            if template.attack_boost_pct > 0:
-                atk_str += f" (+{template.attack_boost_pct}%)"
-                
-            def_str = f"DEF: {template.defence_stat}"
-            if template.defence_boost_pct > 0:
-                def_str += f" (+{template.defence_boost_pct}%)"
-                
-            content = (
-                f"Player: **{template.display_name}**\n"
-                f"Rarity: **{template.rarity}**\n\n"
-                f"{atk_str}\n"
-                f"{def_str}"
-            )
-
+        content = _format_card_details(user_card, template, interaction, sim_stats=sim_stats)
         await interaction.followup.send(content=content, file=file)
 
     @md_group.command(
@@ -453,8 +515,6 @@ class MdSettingsCog(commands.Cog, name="Settings"):
         ]
     )
     async def list_cards(self, interaction: discord.Interaction, sort_by: str = "ovr", reverse: bool = False, user: str | None = None, event: str | None = None):
-        await interaction.response.defer()
-
         target_db = None
         target_id = None
         target_name = None
@@ -468,19 +528,13 @@ class MdSettingsCog(commands.Cog, name="Settings"):
             if clean.isdigit():
                 user_id = int(clean)
                 target_db = await DiscordUser.objects.filter(discord_id=user_id).afirst()
-                if not target_db:
-                    try:
-                        d_user = await self.bot.fetch_user(user_id)
-                        target_db, _ = await DiscordUser.objects.aget_or_create(discord_id=user_id, defaults={"username": d_user.name})
-                    except:
-                        pass
             if not target_db:
                 target_db = await DiscordUser.objects.filter(username__istartswith=user).afirst()
             if not target_db:
                 target_db = await DiscordUser.objects.filter(username__icontains=user).afirst()
 
             if not target_db:
-                return await interaction.followup.send(f"User '{user}' not found.", ephemeral=True)
+                return await interaction.response.send_message(f"User '{user}' not found.", ephemeral=True)
             
             target_id = target_db.discord_id
             target_name = target_db.username or f"User #{target_id}"
@@ -495,17 +549,23 @@ class MdSettingsCog(commands.Cog, name="Settings"):
                 target_db.username = target_name
                 await target_db.asave(update_fields=["username"])
 
-        # Privacy check: if viewing someone else's inventory
+        # Privacy check: if viewing someone else's inventory (defer ephemerally for admin bypass!)
+        is_private_admin_view = False
         if target_id != interaction.user.id and target_db.is_inventory_private:
-            # Check if requester is a bot admin (they bypass privacy)
             is_requester_admin = await self.bot.is_admin(interaction.user)
             if not is_requester_admin:
-                return await interaction.followup.send(
+                return await interaction.response.send_message(
                     f"🔒 **{target_name}**'s inventory is set to private.", ephemeral=True
                 )
+            is_private_admin_view = True
 
-        # We'll initialize the view which will handle fetching and pagination
-        view = SettingsCardListView(target_db, sort_by, self.bot, reverse, requester_id=interaction.user.id, event=event)
+        await interaction.response.defer(ephemeral=is_private_admin_view)
+
+        # Initialize the view which handles fetching and pagination
+        view = SettingsCardListView(
+            target_db, sort_by, self.bot, reverse,
+            ephemeral=is_private_admin_view, requester_id=interaction.user.id, event=event
+        )
         await view.update_view(interaction)
 
     @app_commands.command(
@@ -666,13 +726,21 @@ class MdSettingsCog(commands.Cog, name="Settings"):
         )
         embed.add_field(name="Your Stats", value=f"✅ Completed: **{completed}**\n⏳ Pending: **{pending}**\n*(Pending invites complete when the new user opens 25 packs)*", inline=False)
         
-        embed.add_field(name="Milestone Rewards", value=(
-            "**1 Invite**: Rare Card\n"
-            "**3 Invites**: Guaranteed Special\n"
-            "**5 Invites**: Event Pack\n"
-            "**10 Invites**: Exclusive Card\n"
-            "**25 Invites**: Limited Icon"
-        ), inline=False)
+        from core.models import ReferralMilestone
+        milestones = [
+            m async for m in ReferralMilestone.objects.filter(is_active=True).order_by("required_invites")
+        ]
+        if milestones:
+            ms_lines = []
+            for m in milestones:
+                inv_word = "Invite" if m.required_invites == 1 else "Invites"
+                auto_tag = " *(auto-granted)*" if m.reward_type != "INFO_ONLY" else ""
+                ms_lines.append(f"**{m.required_invites} {inv_word}**: {m.reward_label}{auto_tag}")
+            ms_value = "\n".join(ms_lines)
+        else:
+            ms_value = "*No referral milestones configured yet.*"
+
+        embed.add_field(name="Milestone Rewards", value=ms_value, inline=False)
 
         await interaction.response.send_message(embed=embed)
 
@@ -761,7 +829,9 @@ class SettingsCardSelect(discord.ui.Select):
                 badges.append(c.upgrade_tier)
             if getattr(c, "refractor", "NONE") != "NONE":
                 badges.append(f"✨{c.refractor}")
-            badge_str = f" [{ ' | '.join(badges) }]" if badges else ""
+            if getattr(c.template, "is_unobtainable", False):
+                badges.append("🚫UNOB")
+            badge_str = f" [{' | '.join(badges)}]" if badges else ""
             ref_note = f" | ✨{c.refractor} Refractor" if getattr(c, "refractor", "NONE") != "NONE" else ""
             options.append(
                 discord.SelectOption(
@@ -773,83 +843,35 @@ class SettingsCardSelect(discord.ui.Select):
         super().__init__(placeholder="Select a card to view...", options=options)
 
     async def callback(self, interaction: discord.Interaction):
-        from core.models import UserCard
+        from core.models import UserCard, UserCardSimStats
         from core.utils import generate_card_image
         import asyncio
 
         await interaction.response.defer()
 
         card_id = self.values[0]
-        card = (
-            await UserCard.objects.filter(card_id=card_id)
-            .select_related("template", "owner", "traded_by")
-            .afirst()
-        )
+
+        @sync_to_async
+        def _fetch():
+            c = (
+                UserCard.objects.filter(card_id=card_id)
+                .select_related("template", "owner", "traded_by")
+                .first()
+            )
+            if not c:
+                return None, None
+            st = UserCardSimStats.objects.filter(user_card=c).first()
+            return c, st
+
+        card, sim_stats = await _fetch()
         if not card:
             return await interaction.followup.send("Card not found.", ephemeral=True)
 
         refractor = getattr(card, "refractor", "NONE")
         image_buffer = await asyncio.to_thread(generate_card_image, card, refractor)
-        file = discord.File(fp=image_buffer, filename=f"{card.template.name}.png")
+        file = discord.File(fp=image_buffer, filename=f"card_{card.id}.png")
 
-        tier_boost = 0
-        tier_str = ""
-        ref_str = ""
-        tier = getattr(card, "upgrade_tier", "NONE")
-        if tier == "SILVER":
-            tier_boost = 5
-            tier_str = "\nUpgrade Tier: 🥈 Silver (+5% ATK & DEF)"
-        elif tier == "GOLD":
-            tier_boost = 10
-            tier_str = "\nUpgrade Tier: 🥇 Gold (+10% ATK & DEF)"
-        elif tier == "DIAMOND":
-            tier_boost = 25
-            tier_str = "\nUpgrade Tier: 💎 Diamond (+25% ATK & DEF)"
-
-        if refractor != "NONE":
-            ref_choices = dict(UserCard.REFRACTOR_CHOICES)
-            ref_label = ref_choices.get(refractor, refractor)
-            ref_str = f"\nRefractor Edition: ✨ **{ref_label}**"
-
-        caught_str = f"Caught on {discord.utils.format_dt(card.caught_at, 'f')} ({discord.utils.format_dt(card.caught_at, 'R')})."
-        
-        # Build traded_by line
-        traded_by_str = ""
-        if card.traded_by:
-            trader_name = card.traded_by.username or str(card.traded_by.discord_id)
-            if interaction.guild:
-                member = interaction.guild.get_member(card.traded_by.discord_id)
-                if member:
-                    trader_name = member.display_name
-            traded_by_str = f"\nTraded by: {trader_name}"
-        
-        atk_boost = getattr(card.template, "attack_boost_pct", 0) or 0
-        def_boost = getattr(card.template, "defence_boost_pct", 0) or 0
-        total_atk_pct = atk_boost + tier_boost
-        total_def_pct = def_boost + tier_boost
-
-        atk_val = card.template.attack_stat
-        if total_atk_pct > 0:
-            boosted_atk = int(atk_val * (1 + total_atk_pct / 100.0))
-            atk_str = f"ATK: {atk_val} (+{total_atk_pct}% -> **{boosted_atk}**)"
-        else:
-            atk_str = f"ATK: {atk_val}"
-
-        def_val = card.template.defence_stat
-        if total_def_pct > 0:
-            boosted_def = int(def_val * (1 + total_def_pct / 100.0))
-            def_str = f"DEF: {def_val} (+{total_def_pct}% -> **{boosted_def}**)"
-        else:
-            def_str = f"DEF: {def_val}"
-            
-        content = (
-            f"Player: **{card.template.display_name}** | #{card.card_id}\n"
-            f"Rarity: **{card.template.rarity}**{ref_str}{tier_str}\n"
-            f"{caught_str}{traded_by_str}\n\n"
-            f"{atk_str}\n"
-            f"{def_str}"
-        )
-
+        content = _format_card_details(card, card.template, interaction, sim_stats=sim_stats)
         await interaction.followup.send(content=content, file=file)
 
 

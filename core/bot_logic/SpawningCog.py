@@ -100,14 +100,18 @@ class CatchModal(discord.ui.Modal, title="Catch Player"):
                 refractor_note = f"\n✨ **REFRACTOR PULL!** You caught a rare **{ref_label}** edition! ✨"
             
             # Update objectives
-            await update_objective_progress(user, "claim_card")
+            if not getattr(self.view_instance, "dropper_id", None):
+                await update_objective_progress(user, "claim_card")
             
-            # Catch Logging
+            # Catch Logging (scoped strictly to this guild)
             if interaction.guild:
-                server_settings = await ServerSettings.objects.exclude(catch_log_channel_id__isnull=True).afirst()
+                server_settings = await ServerSettings.objects.filter(
+                    guild_id=interaction.guild_id,
+                    catch_log_channel_id__isnull=False,
+                ).afirst()
                 if server_settings and server_settings.catch_log_channel_id:
                     log_channel = interaction.client.get_channel(server_settings.catch_log_channel_id)
-                    if log_channel:
+                    if log_channel and getattr(log_channel, "guild", None) and log_channel.guild.id == interaction.guild_id:
                         log_embed = discord.Embed(
                             title="New Card Caught!",
                             description=f"**{interaction.user.name}** caught **{self.card_template.name}** ({self.card_template.rarity}){refractor_note}",
@@ -238,7 +242,8 @@ class SignManagerModal(discord.ui.Modal, title="Sign Manager"):
                 await UserManager.objects.acreate(owner=user, manager=self.manager)
                 eq_text = " (Auto-equipped as your active manager!)"
 
-            await update_objective_progress(user, "claim_card")
+            if not getattr(self.view_instance, "dropper_id", None):
+                await update_objective_progress(user, "claim_card")
 
             prem_tag = " • ⭐ **PREMIUM**" if getattr(self.manager, "category", "DEFAULT") == "PREMIUM" else ""
             await interaction.response.send_message(
@@ -357,7 +362,8 @@ class ClaimLogoModal(discord.ui.Modal, title="Claim Club Crest"):
                 await UserLogo.objects.acreate(owner=user, logo=self.logo)
                 eq_text = " (Auto-equipped as your active crest!)"
 
-            await update_objective_progress(user, "claim_card")
+            if not getattr(self.view_instance, "dropper_id", None):
+                await update_objective_progress(user, "claim_card")
 
             prem_tag = " • ⭐ **PREMIUM**" if getattr(self.logo, "category", "DEFAULT") == "PREMIUM" else ""
             await interaction.response.send_message(
@@ -374,9 +380,10 @@ class ClaimLogoModal(discord.ui.Modal, title="Claim Club Crest"):
 
 
 class ClaimLogoView(discord.ui.View):
-    def __init__(self, logo):
+    def __init__(self, logo, dropper_id: int | None = None):
         super().__init__(timeout=300)
         self.logo = logo
+        self.dropper_id = dropper_id
         self.caught = False
         self.message = None
 
@@ -389,11 +396,22 @@ class ClaimLogoView(discord.ui.View):
     async def on_timeout(self):
         for child in self.children:
             child.disabled = True
+        if not self.caught and self.dropper_id:
+            try:
+                dropper_db = await DiscordUser.objects.filter(discord_id=self.dropper_id).afirst()
+                if dropper_db:
+                    await UserOwnedLogo.objects.acreate(user=dropper_db, logo=self.logo)
+            except Exception:
+                pass
         if self.message and not self.caught:
             try:
                 embed = self.message.embeds[0] if self.message.embeds else None
                 if embed:
-                    embed.description = "🏃💨 **Too slow!** The club crest was not claimed."
+                    embed.description = (
+                        f"⏰ Nobody claimed the crest in time! **{self.logo.name}** was returned to <@{self.dropper_id}>."
+                        if self.dropper_id
+                        else "🏃💨 **Too slow!** The club crest was not claimed."
+                    )
                     embed.color = discord.Color.red()
                     await self.message.edit(embed=embed, view=None)
             except discord.NotFound:
@@ -408,6 +426,11 @@ class ClaimLogoView(discord.ui.View):
         if self.caught:
             await interaction.response.send_message(
                 f"{interaction.user.mention} Someone else already claimed this crest!", ephemeral=True
+            )
+            return
+        if self.dropper_id and interaction.user.id == self.dropper_id:
+            await interaction.response.send_message(
+                "❌ You dropped this crest! You cannot claim your own drop.", ephemeral=True
             )
             return
         await interaction.response.send_modal(ClaimLogoModal(self.logo, self))
@@ -465,24 +488,42 @@ class DroppedCatchModal(discord.ui.Modal, title="Catch Dropped Card"):
                 defaults={"username": interaction.user.name},
             )
 
-            # Transfer ownership of the exact card (preserving refractor and upgrade tier without rerolling!)
+            # Transfer ownership atomically verifying dropper still owns the card
             @sync_to_async
             def transfer_card():
-                from core.models import UserCard, DiscordUser
-                uc = UserCard.objects.select_related("template", "owner").get(id=self.user_card.id)
-                old_owner = uc.owner
-                uc.owner = catcher
-                uc.save()
-
-                catcher.cards_collected += 1
-                catcher.save()
-
-                if old_owner:
-                    old_owner.cards_collected = max(0, old_owner.cards_collected - 1)
-                    old_owner.save()
-                return uc
+                from django.db import transaction
+                from core.models import UserCard, DiscordUser, FavouriteCard
+                with transaction.atomic():
+                    uc = UserCard.objects.select_for_update().select_related("template", "owner").filter(
+                        id=self.user_card.id
+                    ).first()
+                    if not uc or uc.owner_id != self.view_instance.dropper.discord_id:
+                        return None
+                    old_owner = DiscordUser.objects.select_for_update().filter(discord_id=uc.owner_id).first()
+                    catcher_locked = DiscordUser.objects.select_for_update().get(discord_id=catcher.discord_id)
+                    uc.owner = catcher_locked
+                    uc.traded_by = old_owner
+                    uc.save(update_fields=["owner", "traded_by"])
+                    if old_owner:
+                        FavouriteCard.objects.filter(owner=old_owner, card=uc).delete()
+                        old_owner.cards_collected = max(0, old_owner.cards_collected - 1)
+                        old_owner.save(update_fields=["cards_collected"])
+                    catcher_locked.cards_collected += 1
+                    catcher_locked.save(update_fields=["cards_collected"])
+                    return uc
 
             updated_card = await transfer_card()
+            if not updated_card:
+                if hasattr(self.view_instance.cog, "active_dropped_cards"):
+                    self.view_instance.cog.active_dropped_cards.discard(self.user_card.id)
+                await interaction.response.send_message(
+                    "❌ This dropped card is no longer available (it was moved or removed).",
+                    ephemeral=True,
+                )
+                return
+
+            from core.utils import clear_card_from_lineups
+            await clear_card_from_lineups(updated_card.id)
 
             if hasattr(self.view_instance.cog, "active_dropped_cards"):
                 self.view_instance.cog.active_dropped_cards.discard(self.user_card.id)
@@ -777,7 +818,7 @@ class SpawningCog(commands.Cog, name="Spawning"):
             log.error(f"Failed to send manager spawn message: {e}")
             return False
 
-    async def _spawn_logo(self, channel: discord.TextChannel, logo=None, rarity: str | None = None) -> bool:
+    async def _spawn_logo(self, channel: discord.TextChannel, logo=None, rarity: str | None = None, dropper_id: int | None = None) -> bool:
         """Spawn a catchable Club Crest / Logo with sub-rarity weighting (Regular 50%, Rare 30%, Legends 15%, GOAT 5%)."""
         if not channel or not getattr(channel, "guild", None):
             return False
@@ -830,9 +871,10 @@ class SpawningCog(commands.Cog, name="Spawning"):
         embed.add_field(name="Crest / Club", value=f"**{club_name}**", inline=True)
         embed.add_field(name="Rarity", value=logo.rarity, inline=True)
         pref_tactic = getattr(logo, "preferred_tactic", "ALL")
+        val_unit = "" if logo.boost_type == "FLAT" else "%"
         embed.add_field(
             name="Synergy Boost",
-            value=f"+{logo.boost_val}% {logo.boost_type} (Tactic: {pref_tactic})",
+            value=f"+{logo.boost_val}{val_unit} {logo.boost_type} (Tactic: {pref_tactic})",
             inline=False
         )
 
@@ -855,7 +897,7 @@ class SpawningCog(commands.Cog, name="Spawning"):
             except Exception as e:
                 log.warning(f"Failed to generate logo image: {e}")
 
-        view = ClaimLogoView(logo)
+        view = ClaimLogoView(logo, dropper_id=dropper_id)
         try:
             if file:
                 msg = await channel.send(file=file, embed=embed, view=view)
@@ -990,7 +1032,7 @@ class SpawningCog(commands.Cog, name="Spawning"):
         def find_drop_card():
             in_lineup_ids = set()
             for lu in Lineup.objects.filter(owner=user):
-                for slot in ["gk", "df1", "df2", "df3", "df4", "df5", "md1", "md2", "md3", "md4", "md5", "at1", "at2", "at3"]:
+                for slot in ["gk", "df1", "df2", "df3", "df4", "df5", "md1", "md2", "md3", "md4", "md5", "at1", "at2", "at3", "at4", "sub1", "sub2", "sub3"]:
                     cid = getattr(lu, f"{slot}_id", None)
                     if cid:
                         in_lineup_ids.add(cid)

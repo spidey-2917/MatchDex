@@ -1,7 +1,13 @@
+import asyncio
+from datetime import timedelta
+
 import discord
 from asgiref.sync import sync_to_async
 from discord import app_commands
 from discord.ext import commands
+from django.db import transaction
+from django.db.models import Case, F, IntegerField, Q, Value, When
+from django.utils import timezone
 
 from core.models import (
     DiscordUser, Lineup, UserCard, CardTemplate,
@@ -9,6 +15,23 @@ from core.models import (
     Logo, UserLogo, UserOwnedLogo
 )
 from core.utils import player_autocomplete, template_autocomplete, SkipPageModal
+
+
+def _format_logo_boost(logo) -> str:
+    unit = "%" if getattr(logo, "boost_type", "FLAT") == "PCT" else ""
+    label = "Team Boost" if unit == "%" else "Flat OVR"
+    return f"+{logo.boost_val}{unit} {label}"
+
+
+def _rarity_rank_expr(field_name: str):
+    return Case(
+        When(**{field_name: "GOAT"}, then=Value(4)),
+        When(**{field_name: "Legends"}, then=Value(3)),
+        When(**{field_name: "Rare"}, then=Value(2)),
+        When(**{field_name: "Regular"}, then=Value(1)),
+        default=Value(0),
+        output_field=IntegerField(),
+    )
 
 # ── Formation configs ───────────────────────────────────────────
 FORMATIONS = {
@@ -171,7 +194,7 @@ class LogoChangeSelect(discord.ui.Select):
             options.append(
                 discord.SelectOption(
                     label=f"{lg.name}{cnt_tag}{prem_tag}{eq_tag}"[:100],
-                    description=f"{lg.club or 'Custom'} • {lg.rarity} • +{lg.boost_val} {lg.boost_type}"[:100],
+                    description=f"{lg.club or 'Custom'} • {lg.rarity} • {_format_logo_boost(lg)}"[:100],
                     value=str(lg.id),
                     default=is_eq,
                 )
@@ -180,14 +203,30 @@ class LogoChangeSelect(discord.ui.Select):
         self.user = user
 
     async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user.discord_id:
+            return await interaction.response.send_message(
+                "Only the owner of this menu can change their logo.", ephemeral=True
+            )
         logo_id = int(self.values[0])
-        logo = await Logo.objects.filter(id=logo_id).afirst()
-        if not logo:
-            return await interaction.response.send_message("❌ Logo not found.", ephemeral=True)
 
-        await UserLogo.objects.aupdate_or_create(owner=self.user, defaults={"logo": logo})
+        @sync_to_async
+        def _equip():
+            owned_item = UserOwnedLogo.objects.filter(
+                user=self.user, logo_id=logo_id
+            ).select_related("logo").first()
+            if not owned_item:
+                return None
+            UserLogo.objects.update_or_create(owner=self.user, defaults={"logo": owned_item.logo})
+            return owned_item.logo
+
+        logo = await _equip()
+        if not logo:
+            return await interaction.response.send_message(
+                "❌ You no longer own that logo.", ephemeral=True
+            )
+
         await interaction.response.send_message(
-            f"✅ Changed active club crest to **{logo.name}** (+{logo.boost_val} {logo.boost_type} bonus)!",
+            f"✅ Changed active club crest to **{logo.name}** ({_format_logo_boost(logo)})!",
             ephemeral=True
         )
 
@@ -223,16 +262,89 @@ class ManagerChangeSelect(discord.ui.Select):
         self.user = user
 
     async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user.discord_id:
+            return await interaction.response.send_message(
+                "Only the owner of this menu can change their manager.", ephemeral=True
+            )
         mgr_id = int(self.values[0])
-        mgr = await Manager.objects.filter(id=mgr_id).afirst()
-        if not mgr:
-            return await interaction.response.send_message("❌ Manager not found.", ephemeral=True)
 
-        await UserManager.objects.aupdate_or_create(owner=self.user, defaults={"manager": mgr})
+        @sync_to_async
+        def _equip():
+            owned_item = UserOwnedManager.objects.filter(
+                user=self.user, manager_id=mgr_id
+            ).select_related("manager").first()
+            if not owned_item:
+                return None
+            UserManager.objects.update_or_create(owner=self.user, defaults={"manager": owned_item.manager})
+            return owned_item.manager
+
+        mgr = await _equip()
+        if not mgr:
+            return await interaction.response.send_message(
+                "❌ You no longer own that manager.", ephemeral=True
+            )
+
         await interaction.response.send_message(
             f"✅ Changed active manager to **{mgr.name}** ({mgr.rarity})!",
             ephemeral=True
         )
+
+
+class _QuickEquipButtonView(discord.ui.View):
+    """Inline button shown on a selected logo/manager preview to equip it in one click."""
+
+    def __init__(self, owner_discord_id: int, item_kind: str, item_id: int, item_label: str):
+        super().__init__(timeout=120)
+        self.owner_discord_id = owner_discord_id
+        self.item_kind = item_kind  # "logo" or "manager"
+        self.item_id = item_id
+        self.item_label = item_label
+
+        btn = discord.ui.Button(
+            label=f"Equip {item_label}"[:80],
+            emoji="⚡",
+            style=discord.ButtonStyle.success,
+        )
+        btn.callback = self._on_equip
+        self.add_item(btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_discord_id:
+            await interaction.response.send_message(
+                "Only the owner can equip this item.", ephemeral=True
+            )
+            return False
+        return True
+
+    async def _on_equip(self, interaction: discord.Interaction):
+        @sync_to_async
+        def _do():
+            owner = DiscordUser.objects.filter(discord_id=self.owner_discord_id).first()
+            if not owner:
+                return False, "Account not found."
+            if self.item_kind == "logo":
+                owned = UserOwnedLogo.objects.filter(user=owner, logo_id=self.item_id).select_related("logo").first()
+                if not owned:
+                    return False, "You no longer own this logo."
+                UserLogo.objects.update_or_create(owner=owner, defaults={"logo": owned.logo})
+                return True, f"✅ Equipped **{owned.logo.name}** ({_format_logo_boost(owned.logo)})!"
+            else:
+                owned = UserOwnedManager.objects.filter(user=owner, manager_id=self.item_id).select_related("manager").first()
+                if not owned:
+                    return False, "You no longer own this manager."
+                UserManager.objects.update_or_create(owner=owner, defaults={"manager": owned.manager})
+                return True, f"✅ Equipped **{owned.manager.name}** ({owned.manager.rarity})!"
+
+        ok, msg = await _do()
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+        try:
+            await interaction.response.edit_message(view=self)
+            await interaction.followup.send(msg, ephemeral=True)
+        except Exception:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(msg, ephemeral=True)
 
 
 class _PaginatedCollectionView(discord.ui.View):
@@ -241,14 +353,28 @@ class _PaginatedCollectionView(discord.ui.View):
     embed_title = "Collection"
     embed_hint = "Select an item from the dropdown menu below to view details."
 
-    def __init__(self, user_db, bot, requester_id=None):
+    def __init__(
+        self,
+        user_db,
+        bot,
+        requester_id=None,
+        sort_by: str = "rarity",
+        reverse: bool = False,
+        filters_summary: str = "",
+        ephemeral: bool = False,
+    ):
         super().__init__(timeout=180)
         self.user_db = user_db
         self.bot = bot
         self.requester_id = requester_id
+        self.sort_by = sort_by
+        self.reverse = reverse
+        self.filters_summary = filters_summary
+        self.ephemeral = ephemeral
         self.page = 0
         self.page_size = 25
         self.total_cards = 0  # Named total_cards for SkipPageModal compatibility
+        self.unique_count = 0
         self.current_items = []
         self.equipped_id = None
 
@@ -286,7 +412,7 @@ class _PaginatedCollectionView(discord.ui.View):
         # Row 0: Pagination Controls (same layout as /md list)
         first_btn = discord.ui.Button(label="<<", style=discord.ButtonStyle.secondary, disabled=(self.page == 0), row=0)
         prev_btn = discord.ui.Button(label="...", style=discord.ButtonStyle.primary, disabled=(self.page == 0), row=0)
-        curr_page_btn = discord.ui.Button(label=str(self.page + 1), style=discord.ButtonStyle.primary, row=0)
+        curr_page_btn = discord.ui.Button(label=str(self.page + 1), style=discord.ButtonStyle.primary, disabled=True, row=0)
         next_page_val = self.page + 2 if self.page + 1 < total_pages else "-"
         next_page_btn = discord.ui.Button(label=str(next_page_val), style=discord.ButtonStyle.secondary, disabled=(next_page_val == "-"), row=0)
         last_btn = discord.ui.Button(label=">>", style=discord.ButtonStyle.secondary, disabled=(self.page + 1 >= total_pages), row=0)
@@ -332,20 +458,30 @@ class _PaginatedCollectionView(discord.ui.View):
             select.row = 2
             self.add_item(select)
 
+        filter_line = f"\n🔎 **Filters:** {self.filters_summary}" if self.filters_summary else ""
+        unique_part = f" (**{self.unique_count}** unique)" if self.unique_count else ""
+        dir_label = "↑ Asc" if self.reverse else "↓ Desc"
         embed = discord.Embed(
             title=self.embed_title,
-            description=f"**Page {self.page + 1} of {max(1, total_pages)}** • Total Owned: **{self.total_cards}**\n*{self.embed_hint}*",
+            description=(
+                f"**Page {self.page + 1} of {max(1, total_pages)}** • "
+                f"Total: **{self.total_cards}**{unique_part} • Sort: `{self.sort_by}` ({dir_label})"
+                f"{filter_line}\n*{self.embed_hint}*"
+            ),
             color=discord.Color.blue()
         )
 
         if interaction.response.is_done():
             await interaction.edit_original_response(content=None, embed=embed, view=self)
         else:
-            await interaction.response.send_message(embed=embed, view=self)
+            await interaction.response.send_message(embed=embed, view=self, ephemeral=self.ephemeral)
 
 
 class ManagerListSelect(discord.ui.Select):
-    def __init__(self, items, equipped_id):
+    def __init__(self, items, equipped_id, owner_discord_id: int, requester_id: int, ephemeral: bool = False):
+        self.owner_discord_id = owner_discord_id
+        self.requester_id = requester_id
+        self.ephemeral = ephemeral
         options = []
         for item in items[:25]:
             m = item.manager
@@ -362,9 +498,8 @@ class ManagerListSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         from core.utils import generate_manager_image
-        import asyncio
 
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=self.ephemeral)
         owned_id = int(self.values[0])
         item = await UserOwnedManager.objects.filter(id=owned_id).select_related("manager", "user").afirst()
         if not item:
@@ -372,6 +507,9 @@ class ManagerListSelect(discord.ui.Select):
 
         mgr = item.manager
         is_equipped = await UserManager.objects.filter(owner=item.user, manager=mgr).aexists()
+        is_self = (item.user.discord_id == interaction.user.id)
+        owner_name = item.user.username or "Owner"
+
         image_buffer = await asyncio.to_thread(generate_manager_image, mgr)
         file = discord.File(fp=image_buffer, filename=f"manager_{mgr.id}.png")
 
@@ -382,7 +520,12 @@ class ManagerListSelect(discord.ui.Select):
             "GOAT": discord.Color.red(),
         }
         prem_desc = " • ⭐ **PREMIUM**" if getattr(mgr, "category", "DEFAULT") == "PREMIUM" else ""
-        eq_desc = " ⭐ **Equipped Active Coach**" if is_equipped else " ✅ **In Your Locker**"
+        if is_equipped:
+            eq_desc = " ⭐ **Equipped Active Coach**"
+        elif is_self:
+            eq_desc = " ✅ **In Your Locker**"
+        else:
+            eq_desc = f" ✅ **In {owner_name}'s Locker**"
         acquired_str = f"Acquired on {discord.utils.format_dt(item.acquired_at, 'f')} ({discord.utils.format_dt(item.acquired_at, 'R')})."
 
         embed = discord.Embed(
@@ -408,35 +551,139 @@ class ManagerListSelect(discord.ui.Select):
             inline=True,
         )
         embed.set_footer(text=f"Copy ID: #{item.id} • Use /manager equip or /manager change to equip!")
-        await interaction.followup.send(file=file, embed=embed)
+
+        view = (
+            _QuickEquipButtonView(interaction.user.id, "manager", mgr.id, mgr.name)
+            if (is_self and not is_equipped)
+            else None
+        )
+        if view:
+            await interaction.followup.send(file=file, embed=embed, view=view, ephemeral=self.ephemeral)
+        else:
+            await interaction.followup.send(file=file, embed=embed, ephemeral=self.ephemeral)
 
 
 class ManagerListView(_PaginatedCollectionView):
-    empty_msg = "👔 You don't own any managers yet! Catch them in wild spawns."
     embed_hint = "Select a manager from the dropdown menu below to view full details."
 
-    def __init__(self, user_db, bot, requester_id=None):
-        super().__init__(user_db, bot, requester_id=requester_id)
+    def __init__(
+        self,
+        user_db,
+        bot,
+        requester_id=None,
+        sort_by: str = "rarity",
+        reverse: bool = False,
+        rarity: str | None = None,
+        category: str | None = None,
+        formation: str | None = None,
+        tactic: str | None = None,
+        search: str | None = None,
+        ephemeral: bool = False,
+    ):
+        parts = []
+        if rarity:
+            parts.append(f"Rarity={rarity}")
+        if category:
+            parts.append(f"Category={category}")
+        if formation:
+            parts.append(f"Formation={formation}")
+        if tactic:
+            parts.append(f"Tactic={tactic}")
+        if search:
+            parts.append(f'Search="{search}"')
+        super().__init__(
+            user_db,
+            bot,
+            requester_id=requester_id,
+            sort_by=sort_by,
+            reverse=reverse,
+            filters_summary=", ".join(parts),
+            ephemeral=ephemeral,
+        )
+        self.rarity_filter = rarity
+        self.category_filter = category
+        self.formation_filter = formation
+        self.tactic_filter = tactic
+        self.search_filter = search
+
         username_str = getattr(user_db, "username", None) or f"User #{getattr(user_db, 'discord_id', 'Unknown')}"
         self.embed_title = f"👔 {username_str}'s Manager Locker"
+        if parts:
+            self.empty_msg = f"👔 No managers matched those filters for **{username_str}**."
+        elif requester_id and requester_id != user_db.discord_id:
+            self.empty_msg = f"👔 **{username_str}** doesn't own any managers yet."
+        else:
+            self.empty_msg = "👔 You don't own any managers yet! Catch them in wild spawns."
 
     async def get_page_items(self):
         @sync_to_async
         def fetch():
             um = UserManager.objects.filter(owner=self.user_db).first()
             self.equipped_id = um.manager_id if um else None
-            qs = UserOwnedManager.objects.filter(user=self.user_db).select_related("manager").order_by("manager__name", "-acquired_at")
+
+            qs = UserOwnedManager.objects.filter(user=self.user_db).select_related("manager")
+            if self.rarity_filter:
+                qs = qs.filter(manager__rarity__iexact=self.rarity_filter)
+            if self.category_filter:
+                qs = qs.filter(manager__category__iexact=self.category_filter)
+            if self.formation_filter:
+                qs = qs.filter(manager__preferred_formation__iexact=self.formation_filter)
+            if self.tactic_filter:
+                qs = qs.filter(manager__preferred_tactic__iexact=self.tactic_filter)
+            if self.search_filter:
+                qs = qs.filter(
+                    Q(manager__name__icontains=self.search_filter)
+                    | Q(manager__nationality__icontains=self.search_filter)
+                )
+
+            qs = qs.annotate(
+                rarity_rank=_rarity_rank_expr("manager__rarity"),
+                prem_rank=Case(
+                    When(manager__category="PREMIUM", then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                ),
+            )
+
+            sort_map = {
+                "rarity": ["-rarity_rank", "-manager__formation_boost_pct", "manager__name"],
+                "boost": ["-manager__formation_boost_pct", "-rarity_rank", "manager__name"],
+                "premium": ["-prem_rank", "-rarity_rank", "manager__name"],
+                "formation": ["manager__preferred_formation", "-rarity_rank", "manager__name"],
+                "name": ["manager__name", "-acquired_at"],
+                "date": ["-acquired_at", "-id"],
+            }
+            order_fields = list(sort_map.get(self.sort_by, sort_map["rarity"]))
+            if self.reverse:
+                order_fields = [f[1:] if f.startswith("-") else f"-{f}" for f in order_fields]
+
+            qs = qs.order_by(*order_fields)
             self.total_cards = qs.count()
+            self.unique_count = qs.values("manager_id").distinct().count()
             start = self.page * self.page_size
             return list(qs[start:start + self.page_size])
+
         return await fetch()
 
     def build_select(self, items):
-        return ManagerListSelect(items, self.equipped_id) if items else None
+        return (
+            ManagerListSelect(
+                items,
+                self.equipped_id,
+                owner_discord_id=self.user_db.discord_id,
+                requester_id=self.requester_id or self.user_db.discord_id,
+                ephemeral=self.ephemeral,
+            )
+            if items
+            else None
+        )
 
 
 class LogoListSelect(discord.ui.Select):
-    def __init__(self, items, equipped_id):
+    def __init__(self, items, equipped_id, owner_discord_id: int, requester_id: int, ephemeral: bool = False):
+        self.owner_discord_id = owner_discord_id
+        self.requester_id = requester_id
+        self.ephemeral = ephemeral
         options = []
         for item in items[:25]:
             lg = item.logo
@@ -445,7 +692,7 @@ class LogoListSelect(discord.ui.Select):
             options.append(
                 discord.SelectOption(
                     label=f"{lg.name}{prem_tag}{eq_tag}"[:100],
-                    description=f"#{item.id} | {lg.rarity} | +{lg.boost_val} {lg.boost_type}"[:100],
+                    description=f"#{item.id} | {lg.rarity} | {_format_logo_boost(lg)}"[:100],
                     value=str(item.id),
                 )
             )
@@ -453,9 +700,8 @@ class LogoListSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         from core.utils import generate_logo_image
-        import asyncio
 
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=self.ephemeral)
         owned_id = int(self.values[0])
         item = await UserOwnedLogo.objects.filter(id=owned_id).select_related("logo", "user").afirst()
         if not item:
@@ -463,6 +709,9 @@ class LogoListSelect(discord.ui.Select):
 
         lg = item.logo
         is_equipped = await UserLogo.objects.filter(owner=item.user, logo=lg).aexists()
+        is_self = (item.user.discord_id == interaction.user.id)
+        owner_name = item.user.username or "Owner"
+
         image_buffer = await asyncio.to_thread(generate_logo_image, lg)
         file = discord.File(fp=image_buffer, filename=f"logo_{lg.id}.png")
 
@@ -473,7 +722,12 @@ class LogoListSelect(discord.ui.Select):
             "GOAT": discord.Color.red(),
         }
         prem_desc = " • ⭐ **PREMIUM**" if getattr(lg, "category", "DEFAULT") == "PREMIUM" else ""
-        eq_desc = " ⭐ **Equipped Active Crest**" if is_equipped else " ✅ **In Your Collection**"
+        if is_equipped:
+            eq_desc = " ⭐ **Equipped Active Crest**"
+        elif is_self:
+            eq_desc = " ✅ **In Your Collection**"
+        else:
+            eq_desc = f" ✅ **In {owner_name}'s Collection**"
         acquired_str = f"Acquired on {discord.utils.format_dt(item.acquired_at, 'f')} ({discord.utils.format_dt(item.acquired_at, 'R')})."
 
         embed = discord.Embed(
@@ -488,41 +742,388 @@ class LogoListSelect(discord.ui.Select):
         tactic_pref = lg.preferred_tactic if lg.preferred_tactic != "ALL" else "Any Tactic"
         embed.add_field(
             name="⚡ Crest Boost",
-            value=f"**Boost:** +{lg.boost_val} {lg.boost_type}\n**Preferred Tactic:** `{tactic_pref}`",
+            value=f"**Boost:** {_format_logo_boost(lg)}\n**Preferred Tactic:** `{tactic_pref}`",
             inline=True,
         )
         embed.set_footer(text=f"Copy ID: #{item.id} • Use /logo equip or /logo change to equip!")
-        await interaction.followup.send(file=file, embed=embed)
+
+        view = (
+            _QuickEquipButtonView(interaction.user.id, "logo", lg.id, lg.name)
+            if (is_self and not is_equipped)
+            else None
+        )
+        if view:
+            await interaction.followup.send(file=file, embed=embed, view=view, ephemeral=self.ephemeral)
+        else:
+            await interaction.followup.send(file=file, embed=embed, ephemeral=self.ephemeral)
 
 
 class LogoListView(_PaginatedCollectionView):
-    empty_msg = "🛡️ You don't own any logos yet! Catch them in wild spawns."
     embed_hint = "Select a club crest from the dropdown menu below to view full details."
 
-    def __init__(self, user_db, bot, requester_id=None):
-        super().__init__(user_db, bot, requester_id=requester_id)
+    def __init__(
+        self,
+        user_db,
+        bot,
+        requester_id=None,
+        sort_by: str = "rarity",
+        reverse: bool = False,
+        rarity: str | None = None,
+        category: str | None = None,
+        boost_type: str | None = None,
+        tactic: str | None = None,
+        search: str | None = None,
+        ephemeral: bool = False,
+    ):
+        parts = []
+        if rarity:
+            parts.append(f"Rarity={rarity}")
+        if category:
+            parts.append(f"Category={category}")
+        if boost_type:
+            parts.append(f"Boost={boost_type}")
+        if tactic:
+            parts.append(f"Tactic={tactic}")
+        if search:
+            parts.append(f'Search="{search}"')
+        super().__init__(
+            user_db,
+            bot,
+            requester_id=requester_id,
+            sort_by=sort_by,
+            reverse=reverse,
+            filters_summary=", ".join(parts),
+            ephemeral=ephemeral,
+        )
+        self.rarity_filter = rarity
+        self.category_filter = category
+        self.boost_type_filter = boost_type
+        self.tactic_filter = tactic
+        self.search_filter = search
+
         username_str = getattr(user_db, "username", None) or f"User #{getattr(user_db, 'discord_id', 'Unknown')}"
         self.embed_title = f"🛡️ {username_str}'s Club Crests"
+        if parts:
+            self.empty_msg = f"🛡️ No logos matched those filters for **{username_str}**."
+        elif requester_id and requester_id != user_db.discord_id:
+            self.empty_msg = f"🛡️ **{username_str}** doesn't own any logos yet."
+        else:
+            self.empty_msg = "🛡️ You don't own any logos yet! Catch them in wild spawns."
 
     async def get_page_items(self):
         @sync_to_async
         def fetch():
             ul = UserLogo.objects.filter(owner=self.user_db).first()
             self.equipped_id = ul.logo_id if ul else None
-            qs = UserOwnedLogo.objects.filter(user=self.user_db).select_related("logo").order_by("logo__name", "-acquired_at")
+
+            qs = UserOwnedLogo.objects.filter(user=self.user_db).select_related("logo")
+            if self.rarity_filter:
+                qs = qs.filter(logo__rarity__iexact=self.rarity_filter)
+            if self.category_filter:
+                qs = qs.filter(logo__category__iexact=self.category_filter)
+            if self.boost_type_filter:
+                qs = qs.filter(logo__boost_type__iexact=self.boost_type_filter)
+            if self.tactic_filter:
+                qs = qs.filter(logo__preferred_tactic__iexact=self.tactic_filter)
+            if self.search_filter:
+                qs = qs.filter(
+                    Q(logo__name__icontains=self.search_filter)
+                    | Q(logo__club__icontains=self.search_filter)
+                )
+
+            qs = qs.annotate(
+                rarity_rank=_rarity_rank_expr("logo__rarity"),
+                prem_rank=Case(
+                    When(logo__category="PREMIUM", then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                ),
+            )
+
+            sort_map = {
+                "rarity": ["-rarity_rank", "-logo__boost_val", "logo__name"],
+                "boost": ["-logo__boost_val", "-rarity_rank", "logo__name"],
+                "premium": ["-prem_rank", "-rarity_rank", "logo__name"],
+                "boost_type": ["logo__boost_type", "-logo__boost_val", "logo__name"],
+                "name": ["logo__name", "-acquired_at"],
+                "date": ["-acquired_at", "-id"],
+            }
+            order_fields = list(sort_map.get(self.sort_by, sort_map["rarity"]))
+            if self.reverse:
+                order_fields = [f[1:] if f.startswith("-") else f"-{f}" for f in order_fields]
+
+            qs = qs.order_by(*order_fields)
             self.total_cards = qs.count()
+            self.unique_count = qs.values("logo_id").distinct().count()
             start = self.page * self.page_size
             return list(qs[start:start + self.page_size])
+
         return await fetch()
 
     def build_select(self, items):
-        return LogoListSelect(items, self.equipped_id) if items else None
+        return (
+            LogoListSelect(
+                items,
+                self.equipped_id,
+                owner_discord_id=self.user_db.discord_id,
+                requester_id=self.requester_id or self.user_db.discord_id,
+                ephemeral=self.ephemeral,
+            )
+            if items
+            else None
+        )
+
+
+class LineupSwitchSelect(discord.ui.Select):
+    def __init__(self, owner_discord_id: int, lineups: list):
+        self.owner_discord_id = owner_discord_id
+        options = []
+        for lu in lineups[:25]:
+            f_name = FORMATIONS.get(lu.formation, FORMATIONS["433"])["name"]
+            power, filled, total = calc_squad_power(lu, lu.formation)
+            active_tag = " ⭐ [Active]" if lu.is_active else ""
+            options.append(
+                discord.SelectOption(
+                    label=f"{lu.name}{active_tag}"[:100],
+                    description=f"{f_name} • {filled}/{total} filled • Power {power}% • {lu.tactic.title()}"[:100],
+                    value=str(lu.id),
+                    default=lu.is_active,
+                )
+            )
+        super().__init__(placeholder="Switch active lineup...", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_discord_id:
+            return await interaction.response.send_message(
+                "Only the owner can switch lineups.", ephemeral=True
+            )
+        lu_id = int(self.values[0])
+
+        @sync_to_async
+        def _switch():
+            with transaction.atomic():
+                lu = Lineup.objects.filter(id=lu_id, owner__discord_id=self.owner_discord_id).first()
+                if not lu:
+                    return None
+                Lineup.objects.filter(owner_id=self.owner_discord_id).update(is_active=False)
+                lu.is_active = True
+                lu.save(update_fields=["is_active"])
+                return lu
+
+        lu = await _switch()
+        if not lu:
+            return await interaction.response.send_message("❌ Lineup not found.", ephemeral=True)
+        f_name = FORMATIONS.get(lu.formation, FORMATIONS["433"])["name"]
+        await interaction.response.send_message(
+            f"✅ Switched active lineup to **{lu.name}** ({f_name})!", ephemeral=True
+        )
 
 
 # ── The Cog ─────────────────────────────────────────────────────
 class TeamCog(commands.Cog, name="Teams"):
     def __init__(self, bot):
         self.bot = bot
+
+    async def lineup_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        @sync_to_async
+        def _fetch():
+            qs = Lineup.objects.filter(owner__discord_id=interaction.user.id).order_by("-is_active", "name")
+            if current:
+                qs = qs.filter(name__icontains=current)
+            return list(qs[:25])
+
+        lineups = await _fetch()
+        choices = []
+        for lu in lineups:
+            f_name = FORMATIONS.get(lu.formation, FORMATIONS["433"])["name"]
+            tag = " ⭐" if lu.is_active else ""
+            choices.append(
+                app_commands.Choice(name=f"{lu.name} ({f_name}){tag}"[:100], value=lu.name)
+            )
+        return choices
+
+    # ─── Multiple Lineups: /team_create, /team_select, /team_list, /team_delete ───
+
+    @app_commands.command(
+        name="team_create",
+        description="Create a new saved squad lineup (up to 5 lineups) and set it active",
+    )
+    @app_commands.describe(
+        name="Unique name for this lineup (e.g. 'Main XI', 'Attacking 4-2-4')",
+        formation="Squad formation",
+    )
+    @app_commands.choices(
+        formation=[
+            app_commands.Choice(name=v["name"], value=k) for k, v in FORMATIONS.items()
+        ]
+    )
+    async def team_create(
+        self, interaction: discord.Interaction, name: str, formation: str = "433"
+    ):
+        clean_name = name.strip()[:50]
+        if not clean_name:
+            return await interaction.response.send_message("❌ Lineup name cannot be empty.", ephemeral=True)
+
+        user, _ = await DiscordUser.objects.aget_or_create(
+            discord_id=interaction.user.id, defaults={"username": interaction.user.name}
+        )
+
+        @sync_to_async
+        def _create():
+            with transaction.atomic():
+                existing = list(Lineup.objects.filter(owner=user))
+                if len(existing) >= 5:
+                    return "LIMIT", None
+                if any(l.name.lower() == clean_name.lower() for l in existing):
+                    return "DUPLICATE", None
+                Lineup.objects.filter(owner=user).update(is_active=False)
+                lu = Lineup.objects.create(
+                    owner=user, name=clean_name, formation=formation, is_active=True
+                )
+                return "OK", lu
+
+        status, lu = await _create()
+        if status == "LIMIT":
+            return await interaction.response.send_message(
+                "❌ You already have **5 saved lineups** (maximum). Delete one with `/team_delete` first.",
+                ephemeral=True,
+            )
+        if status == "DUPLICATE":
+            return await interaction.response.send_message(
+                f"❌ You already have a lineup named **{clean_name}**! Pick a different name or use `/team_select`.",
+                ephemeral=True,
+            )
+
+        f_name = FORMATIONS.get(formation, FORMATIONS["433"])["name"]
+        await interaction.response.send_message(
+            f"✅ Created and activated lineup **{lu.name}** (`{f_name}`)!\n"
+            f"Use `/team_auto` to auto-fill starters & subs, or `/team_add` to build manually.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="team_select",
+        description="Switch your active squad lineup to another saved lineup",
+    )
+    @app_commands.describe(lineup_name="Saved lineup to activate")
+    @app_commands.autocomplete(lineup_name=lineup_autocomplete)
+    async def team_select(self, interaction: discord.Interaction, lineup_name: str):
+        @sync_to_async
+        def _select():
+            with transaction.atomic():
+                lu = Lineup.objects.filter(
+                    owner__discord_id=interaction.user.id, name__iexact=lineup_name.strip()
+                ).first()
+                if not lu:
+                    lu = Lineup.objects.filter(
+                        owner__discord_id=interaction.user.id, name__icontains=lineup_name.strip()
+                    ).first()
+                if not lu:
+                    return None
+                Lineup.objects.filter(owner__discord_id=interaction.user.id).update(is_active=False)
+                lu.is_active = True
+                lu.save(update_fields=["is_active"])
+                return lu
+
+        lu = await _select()
+        if not lu:
+            return await interaction.response.send_message(
+                f"❌ No saved lineup matching **{lineup_name}**. Check `/team_list`.",
+                ephemeral=True,
+            )
+        f_name = FORMATIONS.get(lu.formation, FORMATIONS["433"])["name"]
+        await interaction.response.send_message(
+            f"✅ Active lineup switched to **{lu.name}** (`{f_name}` • `{lu.tactic.title()}`)!",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="team_list",
+        description="View all your saved squad lineups and switch between them",
+    )
+    async def team_list(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        user, _ = await DiscordUser.objects.aget_or_create(
+            discord_id=interaction.user.id, defaults={"username": interaction.user.name}
+        )
+
+        @sync_to_async
+        def _fetch():
+            return list(
+                Lineup.objects.filter(owner=user)
+                .select_related(
+                    "gk__template", "df1__template", "df2__template", "df3__template",
+                    "df4__template", "df5__template", "md1__template", "md2__template",
+                    "md3__template", "md4__template", "md5__template", "at1__template",
+                    "at2__template", "at3__template", "at4__template",
+                )
+                .order_by("-is_active", "name")
+            )
+
+        lineups = await _fetch()
+        if not lineups:
+            return await interaction.followup.send(
+                "📋 You don't have any lineups yet! Use `/team_create` or `/team_begin`.",
+                ephemeral=True,
+            )
+
+        embed = discord.Embed(
+            title=f"📋 {interaction.user.display_name}'s Saved Lineups ({len(lineups)}/5)",
+            description="Select a lineup from the dropdown below to switch your active squad.",
+            color=discord.Color.blue(),
+        )
+        for lu in lineups:
+            f_name = FORMATIONS.get(lu.formation, FORMATIONS["433"])["name"]
+            power, filled, total = calc_squad_power(lu, lu.formation)
+            badge = "⭐ **[ACTIVE]** " if lu.is_active else ""
+            embed.add_field(
+                name=f"{badge}{lu.name}",
+                value=f"Formation: `{f_name}` • Tactic: `{lu.tactic.title()}` • Filled: **{filled}/{total}** • Power: **{power}%**",
+                inline=False,
+            )
+
+        view = discord.ui.View(timeout=120)
+        view.add_item(LineupSwitchSelect(interaction.user.id, lineups))
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+    @app_commands.command(
+        name="team_delete",
+        description="Delete one of your saved squad lineups",
+    )
+    @app_commands.describe(lineup_name="Saved lineup to delete")
+    @app_commands.autocomplete(lineup_name=lineup_autocomplete)
+    async def team_delete(self, interaction: discord.Interaction, lineup_name: str):
+        @sync_to_async
+        def _delete():
+            with transaction.atomic():
+                lu = Lineup.objects.filter(
+                    owner__discord_id=interaction.user.id, name__iexact=lineup_name.strip()
+                ).first()
+                if not lu:
+                    return None, None
+                was_active = lu.is_active
+                deleted_name = lu.name
+                lu.delete()
+                new_active = None
+                if was_active:
+                    nxt = Lineup.objects.filter(owner__discord_id=interaction.user.id).first()
+                    if nxt:
+                        nxt.is_active = True
+                        nxt.save(update_fields=["is_active"])
+                        new_active = nxt.name
+                return deleted_name, new_active
+
+        deleted_name, new_active = await _delete()
+        if not deleted_name:
+            return await interaction.response.send_message(
+                f"❌ Lineup **{lineup_name}** not found.", ephemeral=True
+            )
+        extra = f" Auto-activated **{new_active}**." if new_active else ""
+        await interaction.response.send_message(
+            f"🗑️ Deleted lineup **{deleted_name}**.{extra}", ephemeral=True
+        )
 
     # ─── /team_begin ────────────────────────────────────────────
     @app_commands.command(
@@ -553,7 +1154,7 @@ class TeamCog(commands.Cog, name="Teams"):
         def get_lineup_data():
             lineup = Lineup.objects.filter(owner=user, is_active=True).first()
             if not lineup:
-                return None, None, None, None, None, None, None, None
+                return None, None, None, None, None, None, None, None, None
 
             from core.models import UserManager, UserLogo
             um = UserManager.objects.select_related("manager").filter(owner=user).first()
@@ -561,6 +1162,7 @@ class TeamCog(commands.Cog, name="Teams"):
             equipped_manager = um.manager if um else None
             equipped_logo = ul.logo if ul else None
 
+            lineup_name = lineup.name or "Main Squad"
             formation_key = lineup.formation
             f_info = FORMATIONS.get(formation_key, FORMATIONS["433"])
             slots = get_formation_slots(formation_key)
@@ -615,7 +1217,7 @@ class TeamCog(commands.Cog, name="Teams"):
                 else:
                     sub_lines.append(f"• *Empty* ({s.upper()})")
 
-            return formation_key, f_info, sections, (power, filled, total), sub_lines, pitch_data, equipped_manager, equipped_logo
+            return formation_key, f_info, sections, (power, filled, total), sub_lines, pitch_data, equipped_manager, equipped_logo, lineup_name
 
         result = await get_lineup_data()
 
@@ -625,10 +1227,10 @@ class TeamCog(commands.Cog, name="Teams"):
             )
             return
 
-        formation_key, f_info, sections, stats, sub_lines, pitch_data, equipped_manager, equipped_logo = result
+        formation_key, f_info, sections, stats, sub_lines, pitch_data, equipped_manager, equipped_logo, lineup_name = result
         power, filled, total = stats
 
-        desc_lines = []
+        desc_lines = [f"📋 **Lineup:** {lineup_name} *(Switch anytime with `/team_list`)*"]
         if equipped_manager:
             from core.bot_logic.quick_sim import normalize_formation_str
             norm_m = normalize_formation_str(equipped_manager.preferred_formation)
@@ -640,7 +1242,7 @@ class TeamCog(commands.Cog, name="Teams"):
             desc_lines.append("👔 **Manager:** None (Use `/manager equip`)")
 
         if equipped_logo:
-            desc_lines.append(f"🛡️ **Logo:** {equipped_logo.name} (+{equipped_logo.boost_val})")
+            desc_lines.append(f"🛡️ **Logo:** {equipped_logo.name} ({_format_logo_boost(equipped_logo)})")
 
         desc_lines.append(f"**Formation:** {f_info['name']}")
 
@@ -827,12 +1429,11 @@ class TeamCog(commands.Cog, name="Teams"):
         def do_auto():
             lineup = Lineup.objects.filter(owner=user, is_active=True).first()
             if not lineup:
-                return None, []
+                return None, [], []
 
             valid_slots = get_formation_slots(lineup.formation)
-            placements = []
-            # Clear existing slots
-            for s in valid_slots:
+            # Clear existing starter & sub slots
+            for s in valid_slots + ["sub1", "sub2", "sub3"]:
                 setattr(lineup, s, None)
 
             placements = []
@@ -847,7 +1448,6 @@ class TeamCog(commands.Cog, name="Teams"):
                     k for k, v in POS_GROUPS.items() if v == expected_group
                 ]
 
-                # Fetch available cards for this group
                 available_cards = (
                     UserCard.objects.filter(
                         owner=user, template__position__in=group_positions
@@ -859,7 +1459,6 @@ class TeamCog(commands.Cog, name="Teams"):
 
                 best_card = None
                 for c in available_cards:
-                    # Skip if a player with this name is already in the lineup
                     if c.template.name.lower() not in used_names:
                         best_card = c
                         break
@@ -869,31 +1468,63 @@ class TeamCog(commands.Cog, name="Teams"):
                     used_card_ids.add(best_card.id)
                     used_names.add(best_card.template.name.lower())
                     placements.append(
-                        f"• **{best_card.template.name}** ({best_card.template.position}) → {slot_name.upper()}"
+                        f"• **{best_card.template.name}** ({best_card.template.position}, {best_card.template.ovr} OVR) → {slot_name.upper()}"
                     )
                 else:
                     placements.append(f"• *No suitable card* for {slot_name.upper()}")
 
+            # Auto-fill bench substitutes (sub1, sub2, sub3) with highest-OVR remaining unique players
+            sub_placements = []
+            remaining_cards = (
+                UserCard.objects.filter(owner=user)
+                .exclude(id__in=used_card_ids)
+                .select_related("template")
+                .order_by("-template__ovr")
+            )
+            sub_slots = ["sub1", "sub2", "sub3"]
+            sub_idx = 0
+            for c in remaining_cards:
+                if sub_idx >= len(sub_slots):
+                    break
+                if c.template.name.lower() in used_names:
+                    continue
+                s_name = sub_slots[sub_idx]
+                setattr(lineup, s_name, c)
+                used_card_ids.add(c.id)
+                used_names.add(c.template.name.lower())
+                sub_placements.append(
+                    f"• **{c.template.name}** ({c.template.position}, {c.template.ovr} OVR) → {s_name.upper()}"
+                )
+                sub_idx += 1
+            while sub_idx < len(sub_slots):
+                sub_placements.append(f"• *Empty* ({sub_slots[sub_idx].upper()})")
+                sub_idx += 1
+
             lineup.save()
             f_info = FORMATIONS.get(lineup.formation, FORMATIONS["433"])
-            return f_info, placements
+            return f_info, placements, sub_placements
 
-        f_info, placements = await do_auto()
+        f_info, placements, sub_placements = await do_auto()
 
         if not f_info:
             await interaction.response.send_message(
-                "Use `/team_begin` first!", ephemeral=True
+                "Use `/team_begin` or `/team_create` first!", ephemeral=True
             )
             return
 
         embed = discord.Embed(
-            title="🤖 Squad Auto-Filled!",
-            description=f"Your best available players were assigned to empty slots:\n\n"
+            title="🤖 Squad & Bench Auto-Filled!",
+            description="Your best available players were assigned to your starting XI and bench:\n\n"
             + "\n".join(placements),
             color=discord.Color.teal(),
         )
+        embed.add_field(
+            name="🔄 Auto-Filled Substitutes",
+            value="\n".join(sub_placements),
+            inline=False,
+        )
         embed.set_footer(
-            text="Use /team_view to see your full squad • /team_add to swap individual players"
+            text="Use /team_view to see your full squad • /team_add or /team_sub to swap players"
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -1188,17 +1819,134 @@ class TeamCog(commands.Cog, name="Teams"):
         else:
             await interaction.followup.send(embed=embed)
 
-    @manager_group.command(name="list", description="List all managers in your collection")
-    async def manager_list(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=False)
-        user, _ = await DiscordUser.objects.aget_or_create(
-            discord_id=interaction.user.id, defaults={"username": interaction.user.display_name or interaction.user.name}
+    async def _run_manager_list(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member | None = None,
+        sort_by: str = "rarity",
+        reverse: bool = False,
+        rarity: str | None = None,
+        category: str | None = None,
+        formation: str | None = None,
+        tactic: str | None = None,
+        search: str | None = None,
+    ):
+        target_member = user or interaction.user
+        is_private_admin_view = False
+        if target_member.id == interaction.user.id:
+            target_db, _ = await DiscordUser.objects.aget_or_create(
+                discord_id=target_member.id,
+                defaults={"username": target_member.display_name or target_member.name},
+            )
+        else:
+            target_db = await DiscordUser.objects.filter(discord_id=target_member.id).afirst()
+            if not target_db:
+                return await interaction.response.send_message(
+                    f"👔 **{target_member.display_name}** doesn't own any managers yet.",
+                    ephemeral=True,
+                )
+            if target_db.is_inventory_private:
+                is_admin = await self.bot.is_admin(interaction.user)
+                if not is_admin:
+                    return await interaction.response.send_message(
+                        f"🔒 **{target_member.display_name}**'s inventory is set to private.",
+                        ephemeral=True,
+                    )
+                is_private_admin_view = True
+
+        await interaction.response.defer(ephemeral=is_private_admin_view)
+        view = ManagerListView(
+            target_db,
+            self.bot,
+            requester_id=interaction.user.id,
+            sort_by=sort_by,
+            reverse=reverse,
+            rarity=rarity,
+            category=category,
+            formation=formation,
+            tactic=tactic,
+            search=search,
+            ephemeral=is_private_admin_view,
         )
-        view = ManagerListView(user, self.bot, requester_id=interaction.user.id)
         await view.update_view(interaction)
+
+    @manager_group.command(name="list", description="List and filter managers in your or another user's locker")
+    @app_commands.choices(
+        sort_by=[
+            app_commands.Choice(name="Rarity (GOAT → Regular)", value="rarity"),
+            app_commands.Choice(name="Boost Strength", value="boost"),
+            app_commands.Choice(name="Premium First", value="premium"),
+            app_commands.Choice(name="Preferred Formation", value="formation"),
+            app_commands.Choice(name="Alphabetical (Name)", value="name"),
+            app_commands.Choice(name="Date Acquired", value="date"),
+        ],
+        rarity=[
+            app_commands.Choice(name="GOAT", value="GOAT"),
+            app_commands.Choice(name="Legends", value="Legends"),
+            app_commands.Choice(name="Rare", value="Rare"),
+            app_commands.Choice(name="Regular", value="Regular"),
+        ],
+        category=[
+            app_commands.Choice(name="Standard", value="DEFAULT"),
+            app_commands.Choice(name="Premium", value="PREMIUM"),
+        ],
+    )
+    async def manager_list(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member | None = None,
+        sort_by: str = "rarity",
+        reverse: bool = False,
+        rarity: str | None = None,
+        category: str | None = None,
+        formation: str | None = None,
+        tactic: str | None = None,
+        search: str | None = None,
+    ):
+        await self._run_manager_list(
+            interaction, user, sort_by, reverse, rarity, category, formation, tactic, search
+        )
+
+    @app_commands.command(name="managers", description="List and filter managers in your locker (shortcut for /manager list)")
+    @app_commands.choices(
+        sort_by=[
+            app_commands.Choice(name="Rarity (GOAT → Regular)", value="rarity"),
+            app_commands.Choice(name="Boost Strength", value="boost"),
+            app_commands.Choice(name="Premium First", value="premium"),
+            app_commands.Choice(name="Preferred Formation", value="formation"),
+            app_commands.Choice(name="Alphabetical (Name)", value="name"),
+            app_commands.Choice(name="Date Acquired", value="date"),
+        ],
+        rarity=[
+            app_commands.Choice(name="GOAT", value="GOAT"),
+            app_commands.Choice(name="Legends", value="Legends"),
+            app_commands.Choice(name="Rare", value="Rare"),
+            app_commands.Choice(name="Regular", value="Regular"),
+        ],
+        category=[
+            app_commands.Choice(name="Standard", value="DEFAULT"),
+            app_commands.Choice(name="Premium", value="PREMIUM"),
+        ],
+    )
+    async def managers_alias(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member | None = None,
+        sort_by: str = "rarity",
+        reverse: bool = False,
+        rarity: str | None = None,
+        category: str | None = None,
+        formation: str | None = None,
+        tactic: str | None = None,
+        search: str | None = None,
+    ):
+        await self._run_manager_list(
+            interaction, user, sort_by, reverse, rarity, category, formation, tactic, search
+        )
 
     @manager_group.command(name="equip", description="Equip a manager from your locker")
     @app_commands.describe(manager_name="Name of the manager to equip")
+    @app_commands.autocomplete(manager_name=owned_manager_autocomplete)
     async def manager_equip(self, interaction: discord.Interaction, manager_name: str):
         await interaction.response.defer(ephemeral=True)
         user, _ = await DiscordUser.objects.aget_or_create(
@@ -1344,7 +2092,7 @@ class TeamCog(commands.Cog, name="Teams"):
                 name=(
                     f"{lg.name}"
                     + (f" ({counts[lg.id]}x)" if counts[lg.id] > 1 else "")
-                    + f" (+{lg.boost_val})"
+                    + f" ({_format_logo_boost(lg)})"
                 )[:100],
                 value=lg.name
             )
@@ -1381,7 +2129,7 @@ class TeamCog(commands.Cog, name="Teams"):
         prem_desc = " • ⭐ **PREMIUM**" if getattr(logo, "category", "DEFAULT") == "PREMIUM" else ""
         embed = discord.Embed(
             title=f"🛡️ Equipped Logo: {logo.name}",
-            description=f"**Club:** {logo.club or 'Custom'} | **Rarity:** {logo.rarity}{prem_desc}\n**Bonus:** +{logo.boost_val} to team stats",
+            description=f"**Club:** {logo.club or 'Custom'} | **Rarity:** {logo.rarity}{prem_desc}\n**Bonus:** {_format_logo_boost(logo)}",
             color=color
         )
 
@@ -1399,17 +2147,158 @@ class TeamCog(commands.Cog, name="Teams"):
         else:
             await interaction.followup.send(embed=embed)
 
-    @logo_group.command(name="list", description="List all club logos in your collection")
-    async def logo_list(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=False)
-        user, _ = await DiscordUser.objects.aget_or_create(
-            discord_id=interaction.user.id, defaults={"username": interaction.user.display_name or interaction.user.name}
+    async def _run_logo_list(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member | None = None,
+        sort_by: str = "rarity",
+        reverse: bool = False,
+        rarity: str | None = None,
+        category: str | None = None,
+        boost_type: str | None = None,
+        tactic: str | None = None,
+        search: str | None = None,
+    ):
+        target_member = user or interaction.user
+        is_private_admin_view = False
+        if target_member.id == interaction.user.id:
+            target_db, _ = await DiscordUser.objects.aget_or_create(
+                discord_id=target_member.id,
+                defaults={"username": target_member.display_name or target_member.name},
+            )
+        else:
+            target_db = await DiscordUser.objects.filter(discord_id=target_member.id).afirst()
+            if not target_db:
+                return await interaction.response.send_message(
+                    f"🛡️ **{target_member.display_name}** doesn't own any logos yet.",
+                    ephemeral=True,
+                )
+            if target_db.is_inventory_private:
+                is_admin = await self.bot.is_admin(interaction.user)
+                if not is_admin:
+                    return await interaction.response.send_message(
+                        f"🔒 **{target_member.display_name}**'s inventory is set to private.",
+                        ephemeral=True,
+                    )
+                is_private_admin_view = True
+
+        await interaction.response.defer(ephemeral=is_private_admin_view)
+        view = LogoListView(
+            target_db,
+            self.bot,
+            requester_id=interaction.user.id,
+            sort_by=sort_by,
+            reverse=reverse,
+            rarity=rarity,
+            category=category,
+            boost_type=boost_type,
+            tactic=tactic,
+            search=search,
+            ephemeral=is_private_admin_view,
         )
-        view = LogoListView(user, self.bot, requester_id=interaction.user.id)
         await view.update_view(interaction)
+
+    @logo_group.command(name="list", description="List, sort, and filter club logos in your or another user's collection")
+    @app_commands.choices(
+        sort_by=[
+            app_commands.Choice(name="Rarity (GOAT → Regular)", value="rarity"),
+            app_commands.Choice(name="Boost Value", value="boost"),
+            app_commands.Choice(name="Premium First", value="premium"),
+            app_commands.Choice(name="Boost Type (FLAT / PCT)", value="boost_type"),
+            app_commands.Choice(name="Alphabetical (Name)", value="name"),
+            app_commands.Choice(name="Date Acquired", value="date"),
+        ],
+        rarity=[
+            app_commands.Choice(name="GOAT", value="GOAT"),
+            app_commands.Choice(name="Legends", value="Legends"),
+            app_commands.Choice(name="Rare", value="Rare"),
+            app_commands.Choice(name="Regular", value="Regular"),
+        ],
+        category=[
+            app_commands.Choice(name="Standard", value="DEFAULT"),
+            app_commands.Choice(name="Premium", value="PREMIUM"),
+        ],
+        boost_type=[
+            app_commands.Choice(name="Flat OVR (+X)", value="FLAT"),
+            app_commands.Choice(name="Percentage (+X%)", value="PCT"),
+        ],
+        tactic=[
+            app_commands.Choice(name="Any Tactic", value="ALL"),
+            app_commands.Choice(name="Balanced", value="balanced"),
+            app_commands.Choice(name="Attacking", value="attacking"),
+            app_commands.Choice(name="Defensive", value="defensive"),
+            app_commands.Choice(name="Possession", value="possession"),
+            app_commands.Choice(name="Counter Attack", value="counter"),
+        ],
+    )
+    async def logo_list(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member | None = None,
+        sort_by: str = "rarity",
+        reverse: bool = False,
+        rarity: str | None = None,
+        category: str | None = None,
+        boost_type: str | None = None,
+        tactic: str | None = None,
+        search: str | None = None,
+    ):
+        await self._run_logo_list(
+            interaction, user, sort_by, reverse, rarity, category, boost_type, tactic, search
+        )
+
+    @app_commands.command(name="logos", description="List, sort, and filter club logos (shortcut for /logo list)")
+    @app_commands.choices(
+        sort_by=[
+            app_commands.Choice(name="Rarity (GOAT → Regular)", value="rarity"),
+            app_commands.Choice(name="Boost Value", value="boost"),
+            app_commands.Choice(name="Premium First", value="premium"),
+            app_commands.Choice(name="Boost Type (FLAT / PCT)", value="boost_type"),
+            app_commands.Choice(name="Alphabetical (Name)", value="name"),
+            app_commands.Choice(name="Date Acquired", value="date"),
+        ],
+        rarity=[
+            app_commands.Choice(name="GOAT", value="GOAT"),
+            app_commands.Choice(name="Legends", value="Legends"),
+            app_commands.Choice(name="Rare", value="Rare"),
+            app_commands.Choice(name="Regular", value="Regular"),
+        ],
+        category=[
+            app_commands.Choice(name="Standard", value="DEFAULT"),
+            app_commands.Choice(name="Premium", value="PREMIUM"),
+        ],
+        boost_type=[
+            app_commands.Choice(name="Flat OVR (+X)", value="FLAT"),
+            app_commands.Choice(name="Percentage (+X%)", value="PCT"),
+        ],
+        tactic=[
+            app_commands.Choice(name="Any Tactic", value="ALL"),
+            app_commands.Choice(name="Balanced", value="balanced"),
+            app_commands.Choice(name="Attacking", value="attacking"),
+            app_commands.Choice(name="Defensive", value="defensive"),
+            app_commands.Choice(name="Possession", value="possession"),
+            app_commands.Choice(name="Counter Attack", value="counter"),
+        ],
+    )
+    async def logos_alias(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member | None = None,
+        sort_by: str = "rarity",
+        reverse: bool = False,
+        rarity: str | None = None,
+        category: str | None = None,
+        boost_type: str | None = None,
+        tactic: str | None = None,
+        search: str | None = None,
+    ):
+        await self._run_logo_list(
+            interaction, user, sort_by, reverse, rarity, category, boost_type, tactic, search
+        )
 
     @logo_group.command(name="equip", description="Equip a club logo from your collection")
     @app_commands.describe(logo_name="Name of the logo to equip")
+    @app_commands.autocomplete(logo_name=owned_logo_autocomplete)
     async def logo_equip(self, interaction: discord.Interaction, logo_name: str):
         await interaction.response.defer(ephemeral=True)
         user, _ = await DiscordUser.objects.aget_or_create(
@@ -1432,7 +2321,7 @@ class TeamCog(commands.Cog, name="Teams"):
             )
 
         await interaction.followup.send(
-            f"✅ **{logo.name}** is now your active club crest (+{logo.boost_val} stat bonus)!",
+            f"✅ **{logo.name}** is now your active club crest ({_format_logo_boost(logo)})!",
             ephemeral=True
         )
 
@@ -1489,7 +2378,7 @@ class TeamCog(commands.Cog, name="Teams"):
         )
         embed.set_image(url=f"attachment://logo_{lg.id}.png")
 
-        boost_desc = f"+{lg.boost_val} {lg.boost_type}"
+        boost_desc = _format_logo_boost(lg)
         tactic_pref = lg.preferred_tactic if lg.preferred_tactic != "ALL" else "Any Tactic"
         embed.add_field(
             name="⚡ Crest Boost",
@@ -1526,10 +2415,6 @@ class TeamCog(commands.Cog, name="Teams"):
             ephemeral=True
         )
 
-    @logo_group.command(name="remove", description="Remove/drop your active club logo (alias for /logo unequip)")
-    async def logo_remove(self, interaction: discord.Interaction):
-        await self.logo_unequip(interaction)
-
     @logo_group.command(name="change", description="Change your active club logo (select from dropdown or type name)")
     @app_commands.describe(logo_name="Optional logo name to change to directly")
     @app_commands.autocomplete(logo_name=owned_logo_autocomplete)
@@ -1557,7 +2442,7 @@ class TeamCog(commands.Cog, name="Teams"):
                     ephemeral=True
                 )
             return await interaction.followup.send(
-                f"✅ Changed active club crest to **{logo.name}** (+{logo.boost_val} stat bonus)!",
+                f"✅ Changed active club crest to **{logo.name}** ({_format_logo_boost(logo)})!",
                 ephemeral=True
             )
 
@@ -1593,21 +2478,47 @@ class TeamCog(commands.Cog, name="Teams"):
 
         @sync_to_async
         def process_drop():
-            item = UserOwnedLogo.objects.filter(user=user, logo__name__iexact=logo_name).select_related("logo").first()
-            if not item:
-                item = UserOwnedLogo.objects.filter(user=user, logo__name__icontains=logo_name).select_related("logo").first()
-            if not item:
-                return None, "NOT_OWNED"
-            # Only block if currently equipped AND user has no duplicate spare copy
-            ul = UserLogo.objects.filter(owner=user, logo=item.logo).first()
-            owned_count = UserOwnedLogo.objects.filter(user=user, logo=item.logo).count()
-            if ul and owned_count <= 1:
-                return None, "IS_EQUIPPED"
-            target_logo = item.logo
-            item.delete()
-            return target_logo, "OK"
+            now = timezone.now()
+            with transaction.atomic():
+                locked_user = DiscordUser.objects.select_for_update().get(discord_id=user.discord_id)
+                if locked_user.last_logo_drop and now < locked_user.last_logo_drop + timedelta(hours=1):
+                    rem = (locked_user.last_logo_drop + timedelta(hours=1)) - now
+                    return rem, "COOLDOWN"
+
+                item = (
+                    UserOwnedLogo.objects.select_for_update()
+                    .filter(user=locked_user, logo__name__iexact=logo_name)
+                    .select_related("logo")
+                    .first()
+                )
+                if not item:
+                    item = (
+                        UserOwnedLogo.objects.select_for_update()
+                        .filter(user=locked_user, logo__name__icontains=logo_name)
+                        .select_related("logo")
+                        .first()
+                    )
+                if not item:
+                    return None, "NOT_OWNED"
+
+                ul = UserLogo.objects.filter(owner=locked_user, logo=item.logo).first()
+                owned_count = UserOwnedLogo.objects.filter(user=locked_user, logo=item.logo).count()
+                if ul and owned_count <= 1:
+                    return None, "IS_EQUIPPED"
+
+                target_logo = item.logo
+                item.delete()
+                locked_user.last_logo_drop = now
+                locked_user.save(update_fields=["last_logo_drop"])
+                return target_logo, "OK"
 
         logo, status = await process_drop()
+        if status == "COOLDOWN":
+            mins = max(1, int(logo.total_seconds()) // 60)
+            return await interaction.followup.send(
+                f"⏳ You can only drop a logo once per hour! Try again in **{mins}m**.",
+                ephemeral=True,
+            )
         if status == "NOT_OWNED":
             return await interaction.followup.send(f"❌ You do not own the logo **{logo_name}** in your collection!", ephemeral=True)
         if status == "IS_EQUIPPED":
@@ -1621,7 +2532,12 @@ class TeamCog(commands.Cog, name="Teams"):
             await UserOwnedLogo.objects.acreate(user=user, logo=logo)
             return await interaction.followup.send("❌ Spawning system unavailable.", ephemeral=True)
 
-        spawned = await spawning_cog._spawn_logo(interaction.channel, logo=logo)
+        spawned = await spawning_cog._spawn_logo(
+            interaction.channel,
+            logo=logo,
+            dropper_id=interaction.user.id,
+            dropper_name=interaction.user.display_name or interaction.user.name,
+        )
         if spawned:
             await interaction.followup.send(
                 f"📦 {interaction.user.mention} dropped their **{logo.name}** ({logo.rarity}) club crest into the channel! Solve and claim it below!"
@@ -1656,10 +2572,6 @@ class TeamCog(commands.Cog, name="Teams"):
             f"✅ **{removed_name}** has been unequipped. Your team no longer has a manager boost.",
             ephemeral=True
         )
-
-    @manager_group.command(name="remove", description="Remove/unequip your active manager (alias for /manager unequip)")
-    async def manager_remove(self, interaction: discord.Interaction):
-        await self.manager_unequip(interaction)
 
     @manager_group.command(name="change", description="Change your active manager (select from dropdown or type name)")
     @app_commands.describe(manager_name="Optional manager name to change to directly")
@@ -1782,92 +2694,99 @@ class TeamCog(commands.Cog, name="Teams"):
 
         @sync_to_async
         def perform_upgrade():
-            clean_id = card.strip("# ")
-            target_card = UserCard.objects.filter(owner=user, card_id__iexact=clean_id).select_related("template").first()
-            if target_card:
-                t = target_card.template
-            else:
-                qs = CardTemplate.objects.all()
-                if "|" in card:
-                    name, ev = card.split("|", 1)
-                    t = qs.filter(name=name, event_name=ev).first()
-                else:
-                    t = qs.filter(name__iexact=card).first() or qs.filter(name__icontains=card).first()
-
-            if not t:
-                return "not_found", None, None, None
-
-            owned = list(UserCard.objects.filter(owner=user, template=t).order_by("caught_at"))
-            if not owned:
-                return "not_owned", t, None, None
-
-            lineup = Lineup.objects.filter(owner=user, is_active=True).first()
-            active_ids = set()
-            if lineup:
-                for s in get_formation_slots(lineup.formation) + ["sub1", "sub2", "sub3"]:
-                    c = getattr(lineup, s, None)
-                    if c:
-                        active_ids.add(c.id)
-
-            if not target_card:
-                for c in owned:
-                    if c.id in active_ids:
-                        target_card = c
-                        break
-                if not target_card:
-                    upgraded_first = [c for c in owned if c.upgrade_tier != "NONE"]
-                    target_card = upgraded_first[0] if upgraded_first else owned[0]
-
-            curr_tier = target_card.upgrade_tier
-            if curr_tier == "NONE":
-                target_tier = "SILVER"
-                needed_copies = 10
-                boost_str = "+5% ATK & DEF"
-            elif curr_tier == "SILVER":
-                target_tier = "GOLD"
-                needed_copies = 25
-                boost_str = "+10% ATK & DEF"
-            elif curr_tier == "GOLD":
-                target_tier = "DIAMOND"
-                needed_copies = 50
-                boost_str = "+25% ATK & DEF"
-            else:
-                return "max_tier", t, target_card, None
-
-            # Filter candidates to burn:
-            # 1. Exclude the target card being upgraded
-            # 2. Exclude cards in the active squad lineup
-            # 3. STRICT PROTECTION: Refractor editions CANNOT be sacrificed!
-            # 4. STRICT PROTECTION: Favorited / Locked cards CANNOT be sacrificed!
             from core.models import FavouriteCard
-            fav_ids = set(FavouriteCard.objects.filter(owner=user).values_list("card_id", flat=True))
 
-            burn_candidates = [
-                c for c in owned 
-                if c.id != target_card.id 
-                and c.id not in active_ids 
-                and (c.refractor == "NONE" or not c.refractor)
-                and c.id not in fav_ids
-            ]
-            if len(burn_candidates) < needed_copies:
-                return "insufficient", t, (len(burn_candidates), needed_copies, target_tier), None
+            with transaction.atomic():
+                locked_user = DiscordUser.objects.select_for_update().get(discord_id=user.discord_id)
+                clean_id = card.strip("# ")
+                target_card = (
+                    UserCard.objects.select_for_update()
+                    .filter(owner=locked_user, card_id__iexact=clean_id)
+                    .select_related("template")
+                    .first()
+                )
+                if target_card:
+                    t = target_card.template
+                else:
+                    qs = CardTemplate.objects.all()
+                    if "|" in card:
+                        name, ev = card.split("|", 1)
+                        t = qs.filter(name=name, event_name=ev).first()
+                    else:
+                        t = qs.filter(name__iexact=card).first() or qs.filter(name__icontains=card).first()
 
-            # Prioritize sacrificing standard non-upgraded duplicates first, oldest caught first
-            burn_candidates.sort(key=lambda c: (
-                0 if c.upgrade_tier == "NONE" else 1,
-                c.caught_at
-            ))
+                if not t:
+                    return "not_found", None, None, None
 
-            burn_ids = [c.id for c in burn_candidates[:needed_copies]]
-            UserCard.objects.filter(id__in=burn_ids).delete()
+                owned = list(
+                    UserCard.objects.select_for_update()
+                    .filter(owner=locked_user, template=t)
+                    .select_related("template")
+                    .order_by("caught_at")
+                )
+                if not owned:
+                    return "not_owned", t, None, None
 
-            target_card.upgrade_tier = target_tier
-            target_card.save(update_fields=["upgrade_tier"])
+                lineup = Lineup.objects.filter(owner=locked_user, is_active=True).first()
+                active_ids = set()
+                if lineup:
+                    for s in get_formation_slots(lineup.formation) + ["sub1", "sub2", "sub3"]:
+                        c = getattr(lineup, s, None)
+                        if c:
+                            active_ids.add(c.id)
 
-            user.cards_collected = max(0, user.cards_collected - needed_copies)
-            user.save(update_fields=["cards_collected"])
+                if not target_card:
+                    for c in owned:
+                        if c.id in active_ids:
+                            target_card = c
+                            break
+                    if not target_card:
+                        upgraded_first = [c for c in owned if c.upgrade_tier != "NONE"]
+                        target_card = upgraded_first[0] if upgraded_first else owned[0]
 
-            return "success", t, target_tier, (needed_copies, boost_str, target_card)
+                curr_tier = target_card.upgrade_tier
+                if curr_tier == "NONE":
+                    target_tier = "SILVER"
+                    needed_copies = 10
+                    boost_str = "+5% ATK & DEF"
+                elif curr_tier == "SILVER":
+                    target_tier = "GOLD"
+                    needed_copies = 25
+                    boost_str = "+10% ATK & DEF"
+                elif curr_tier == "GOLD":
+                    target_tier = "DIAMOND"
+                    needed_copies = 50
+                    boost_str = "+25% ATK & DEF"
+                else:
+                    return "max_tier", t, target_card, None
+
+                fav_ids = set(FavouriteCard.objects.filter(owner=locked_user).values_list("card_id", flat=True))
+
+                burn_candidates = [
+                    c for c in owned
+                    if c.id != target_card.id
+                    and c.id not in active_ids
+                    and (c.refractor == "NONE" or not c.refractor)
+                    and c.id not in fav_ids
+                ]
+                if len(burn_candidates) < needed_copies:
+                    return "insufficient", t, (len(burn_candidates), needed_copies, target_tier), None
+
+                burn_candidates.sort(key=lambda c: (
+                    0 if c.upgrade_tier == "NONE" else 1,
+                    c.caught_at
+                ))
+
+                burn_ids = [c.id for c in burn_candidates[:needed_copies]]
+                UserCard.objects.filter(id__in=burn_ids).delete()
+
+                target_card.upgrade_tier = target_tier
+                target_card.save(update_fields=["upgrade_tier"])
+
+                locked_user.cards_collected = max(0, locked_user.cards_collected - needed_copies)
+                locked_user.save(update_fields=["cards_collected"])
+
+                return "success", t, target_tier, (needed_copies, boost_str, target_card)
 
         status, t, data1, data2 = await perform_upgrade()
         if status == "not_found":
@@ -1888,9 +2807,9 @@ class TeamCog(commands.Cog, name="Teams"):
         badge = "🥈" if target_tier == "SILVER" else ("🥇" if target_tier == "GOLD" else "💎")
 
         from core.utils import generate_card_image
-        import asyncio
         image_buffer = await asyncio.to_thread(generate_card_image, target_card, target_card.refractor)
-        file = discord.File(fp=image_buffer, filename=f"{target_card.template.name}.png")
+        fname = f"upgrade_{target_card.id}.png"
+        file = discord.File(fp=image_buffer, filename=fname)
 
         ref_str = f" • ✨ {target_card.refractor} Refractor" if target_card.refractor != "NONE" else ""
 
@@ -1901,7 +2820,7 @@ class TeamCog(commands.Cog, name="Teams"):
                         f"🔥 **Sacrificed:** {needed_copies} duplicate copies",
             color=discord.Color.green()
         )
-        embed.set_image(url=f"attachment://{target_card.template.name}.png")
+        embed.set_image(url=f"attachment://{fname}")
         embed.set_footer(text=f"Card ID: #{target_card.card_id}{ref_str} • Enjoy your powered-up card on the pitch!")
         await interaction.followup.send(file=file, embed=embed)
 

@@ -171,3 +171,29 @@ docker_logs.txt
 extracted_errors.txt
 organized_errors.txt
 parsed_errors.txt
+*.log
+logs/
+
+# Internal cost transcripts, rollout checklists & local scratch files
+updatecosts.txt
+rollout_checklist.txt
+scratch/
+*.bak
+*.tmp
+
+# Additional secrets, env variants, keys & database dumps
+.env.*
+!.env.example
+*.pem
+*.key
+*.ppk
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sql
+*.dump
+
+# OS metadata junk
+.DS_Store
+Thumbs.db
+desktop.ini

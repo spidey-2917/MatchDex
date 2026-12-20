@@ -32,17 +32,18 @@ log = logging.getLogger("matchdex.bot")
 
 
 # ── Global View & Modal interaction_check monkey-patch ────────
-# This ensures that ALL buttons, select dropdowns, and modals
-# across the bot run through the blacklist check automatically.
-_original_view_interaction_check = discord.ui.View.interaction_check
+# This ensures that ALL buttons, select dropdowns, Components V2 LayoutViews,
+# and modals across the bot run through the blacklist check automatically.
+_base_view_cls = getattr(discord.ui, "BaseView", discord.ui.View)
+_original_base_view_interaction_check = _base_view_cls.interaction_check
 _original_modal_interaction_check = discord.ui.Modal.interaction_check
 
-async def _global_view_interaction_check(self, interaction: discord.Interaction) -> bool:
+async def _global_base_view_interaction_check(self, interaction: discord.Interaction) -> bool:
     bot = interaction.client
     if hasattr(bot, "blacklist_check"):
         if not await bot.blacklist_check(interaction):
             return False
-    return await _original_view_interaction_check(self, interaction)
+    return await _original_base_view_interaction_check(self, interaction)
 
 async def _global_modal_interaction_check(self, interaction: discord.Interaction) -> bool:
     bot = interaction.client
@@ -51,7 +52,7 @@ async def _global_modal_interaction_check(self, interaction: discord.Interaction
             return False
     return await _original_modal_interaction_check(self, interaction)
 
-discord.ui.View.interaction_check = _global_view_interaction_check
+_base_view_cls.interaction_check = _global_base_view_interaction_check
 discord.ui.Modal.interaction_check = _global_modal_interaction_check
 
 
@@ -90,38 +91,37 @@ class MatchdexTree(app_commands.CommandTree):
         command: discord.app_commands.Command | discord.app_commands.ContextMenu
     ):
         if interaction.guild:
+            command_name = getattr(command, 'qualified_name', command.name)
+            # Never leak sensitive admin or promo command arguments to guild log channels
+            if command_name.startswith("admin") or command_name == "promo":
+                return
+
             from core.models import ServerSettings
             from django.utils import timezone
-            
-            # Fetch settings globally
-            settings = await ServerSettings.objects.exclude(command_log_channel_id__isnull=True).afirst()
-            if settings and settings.command_log_channel_id:
-                log_channel = interaction.client.get_channel(settings.command_log_channel_id)
-                if log_channel:
-                    command_name = getattr(command, 'qualified_name', command.name)
-                    
-                    # Create rich embed
+
+            # Strictly scope command logging to the guild where the command ran
+            guild_cfg = await ServerSettings.objects.filter(
+                guild_id=interaction.guild_id,
+                command_log_channel_id__isnull=False,
+            ).afirst()
+            if guild_cfg and guild_cfg.command_log_channel_id:
+                log_channel = interaction.client.get_channel(guild_cfg.command_log_channel_id)
+                if log_channel and getattr(log_channel, "guild", None) and log_channel.guild.id == interaction.guild_id:
                     embed = discord.Embed(
                         title="Command Executed",
                         color=discord.Color.blue(),
                         timestamp=timezone.now()
                     )
-                    
                     embed.add_field(name="Command", value=f"`/{command_name}`", inline=False)
                     embed.add_field(name="User", value=f"{interaction.user} ({interaction.user.id})", inline=True)
                     embed.add_field(name="Channel", value=f"{interaction.channel.mention}", inline=True)
-                    
-                    # Append arguments if available
                     options_str = []
                     for name, value in getattr(interaction.namespace, '__dict__', {}).items():
                         if not name.startswith('_'):
                             options_str.append(f"**{name}**: {value}")
-                    
                     if options_str:
-                        embed.add_field(name="Arguments", value="\n".join(options_str), inline=False)
-                        
+                        embed.add_field(name="Arguments", value="\n".join(options_str)[:1024], inline=False)
                     embed.set_footer(text=f"User ID: {interaction.user.id}")
-                    
                     try:
                         await log_channel.send(embed=embed)
                     except discord.Forbidden:
@@ -153,13 +153,13 @@ class MatchdexBot(commands.AutoShardedBot):
             tree_cls=MatchdexTree,
         )
 
-        # Admin IDs from .env (immutable base set)
+        # Root owner IDs from .env (immutable base set)
         raw = os.getenv("ADMIN_IDS", "")
-        self.admin_ids: set[int] = {
+        self.root_admin_ids: set[int] = {
             int(v.strip()) for v in raw.split(",") if v.strip().isdigit()
         }
-        # Merge co-admins from config.yml
-        self.admin_ids.update(settings.co_admins)
+        self.admin_ids: set[int] = set(self.root_admin_ids)
+        self.refresh_admin_ids()
 
         # Caches populated in on_ready and synced periodically
         self.blacklisted_users: set[int] = set()
@@ -242,9 +242,28 @@ class MatchdexBot(commands.AutoShardedBot):
         except Exception as e:
             log.error("Failed to sync blacklist cache: %s", e)
 
+    def refresh_admin_ids(self):
+        """Rebuild effective admin_ids from immutable .env root admins + current config.yml co-admins."""
+        self.admin_ids = set(self.root_admin_ids)
+        for uid in getattr(settings, "co_admins", []) or []:
+            try:
+                self.admin_ids.add(int(uid))
+            except (TypeError, ValueError):
+                pass
+
+    async def is_root_owner(self, user: discord.User) -> bool:
+        """Tier 0: Discord App Owner or .env ADMIN_IDS."""
+        if user.id in self.root_admin_ids:
+            return True
+        return await self.is_owner(user)
+
     async def blacklist_check(self, interaction: discord.Interaction) -> bool:
         user_id = interaction.user.id
         guild_id = interaction.guild_id
+
+        # Tier 0 root owners are immune from blacklist lockouts
+        if await self.is_root_owner(interaction.user):
+            return True
 
         user_blocked = await self.is_user_blacklisted(user_id)
         guild_blocked = await self.is_guild_blacklisted(guild_id) if guild_id else False
@@ -307,8 +326,8 @@ class MatchdexBot(commands.AutoShardedBot):
         log.info("Logged in as %s (ID: %s)", self.user, self.user.id)
 
         # Merge co-admins from config (in case read_settings ran after __init__)
-        self.admin_ids.update(settings.co_admins)
-        log.info("Admins configured: %d", len(self.admin_ids))
+        self.refresh_admin_ids()
+        log.info("Admins configured: %d (root: %d)", len(self.admin_ids), len(self.root_admin_ids))
 
         # Load caches and start periodic background sync
         await self.load_blacklist_cache()
@@ -390,6 +409,9 @@ class MatchdexBot(commands.AutoShardedBot):
 
         # Permission checks
         if isinstance(error, app_commands.CheckFailure):
+            if isinstance(error, app_commands.NoPrivateMessage):
+                await reply("This command can only be used inside a server.")
+                return
             if isinstance(error, app_commands.BotMissingPermissions):
                 perms = ", ".join(error.missing_permissions)
                 await reply(f"I'm missing permissions: `{perms}`.")

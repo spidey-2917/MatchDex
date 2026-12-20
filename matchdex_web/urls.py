@@ -19,8 +19,11 @@ from django.urls import path
 from django.conf import settings
 from django.conf.urls.static import static
 
+from core.views import topgg_webhook
+
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('webhooks/topgg/', topgg_webhook, name='topgg_webhook'),
 ]
 
 # Serve media files during development
