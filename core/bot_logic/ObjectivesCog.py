@@ -378,6 +378,7 @@ class ObjectivesCog(commands.Cog, name="Objectives"):
                 )
 
                 async def claim_callback(intx: discord.Interaction, obj_id=obj.id, target_btn=btn):
+                    await intx.response.defer()
                     res = await claim_objective_reward(user, obj_id)
                     if res:
                         target_btn.disabled = True
@@ -385,10 +386,10 @@ class ObjectivesCog(commands.Cog, name="Objectives"):
                         target_btn.label = "Claimed"
                         refreshed_objs = await get_or_assign_daily_objectives(user)
                         new_embed = await cog_ref._build_daily_embed(interaction, user, refreshed_objs)
-                        await intx.response.edit_message(embed=new_embed, view=view)
+                        await intx.edit_original_response(embed=new_embed, view=view)
                         await intx.followup.send(_format_claim_celebration(res, "Daily"), ephemeral=True)
                     else:
-                        await intx.response.send_message(
+                        await intx.followup.send(
                             "❌ Could not claim reward. You may have already claimed it.",
                             ephemeral=True,
                         )
@@ -451,16 +452,17 @@ class ObjectivesCog(commands.Cog, name="Objectives"):
                 )
 
                 async def claim_weekly_callback(intx: discord.Interaction, obj_id=obj.id, target_btn=btn):
+                    await intx.response.defer()
                     res = await claim_weekly_objective_reward(user, obj_id)
                     if res:
                         target_btn.disabled = True
                         target_btn.style = discord.ButtonStyle.secondary
                         target_btn.label = "Claimed"
                         refreshed = await get_or_assign_weekly_objectives(user)
-                        await intx.response.edit_message(embed=_build_weekly_embed(refreshed), view=view)
+                        await intx.edit_original_response(embed=_build_weekly_embed(refreshed), view=view)
                         await intx.followup.send(_format_claim_celebration(res, "Weekly"), ephemeral=True)
                     else:
-                        await intx.response.send_message(
+                        await intx.followup.send(
                             "❌ Could not claim reward. You may have already claimed it.",
                             ephemeral=True,
                         )

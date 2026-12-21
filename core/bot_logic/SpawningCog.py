@@ -897,7 +897,7 @@ class SpawningCog(commands.Cog, name="Spawning"):
             log.error(f"Failed to send manager spawn message: {e}")
             return False
 
-    async def _spawn_logo(self, channel: discord.TextChannel, logo=None, rarity: str | None = None, dropper_id: int | None = None) -> bool:
+    async def _spawn_logo(self, channel: discord.TextChannel, logo=None, rarity: str | None = None, dropper_id: int | None = None, dropper_name: str | None = None) -> bool:
         """Spawn a catchable Club Crest / Logo with sub-rarity weighting (Regular 50%, Rare 30%, Legends 15%, GOAT 5%)."""
         if not channel or not getattr(channel, "guild", None):
             return False
@@ -956,6 +956,8 @@ class SpawningCog(commands.Cog, name="Spawning"):
             value=f"+{logo.boost_val}{val_unit} {logo.boost_type} (Tactic: {pref_tactic})",
             inline=False
         )
+        if dropper_name:
+            embed.set_footer(text=f"Dropped by {dropper_name} | Rarity: {logo.rarity}")
 
         file = None
         if logo.image:

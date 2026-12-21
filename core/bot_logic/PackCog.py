@@ -268,26 +268,32 @@ class PlayerPickView(discord.ui.View):
             def _claim_atomic():
                 with transaction.atomic():
                     pending = (
-                        PendingPlayerPick.objects.select_for_update()
+                        PendingPlayerPick.objects.select_for_update(of=("self",))
                         .select_related("user")
                         .filter(id=self.pending_pick_id)
                         .first()
                     )
                     if not pending or pending.is_claimed:
-                        return None, None
+                        return None, None, None
                     pending.is_claimed = True
-                    pending.chosen_template_id = card.id
-                    pending.claimed_at = timezone.now()
-                    pending.save(update_fields=["is_claimed", "chosen_template", "claimed_at"])
+                    pending.save(update_fields=["is_claimed"])
 
                     user = DiscordUser.objects.select_for_update().get(discord_id=pending.user_id)
-                    UserCard.objects.create(owner=user, template_id=card.id, refractor=ref)
+                    new_card = UserCard.objects.create(owner=user, template_id=card.id, refractor=ref)
                     user.cards_collected = F("cards_collected") + 1
                     user.save(update_fields=["cards_collected"])
                     user.refresh_from_db(fields=["cards_collected", "total_packs_opened"])
-                    return user, card
+                    return user, card, new_card
 
-            user_obj, claimed_card = await _claim_atomic()
+            try:
+                user_obj, claimed_card, new_user_card = await _claim_atomic()
+            except Exception:
+                self._claimed = False
+                return await interaction.followup.send(
+                    "❌ Something went wrong claiming your card — please click the button again!",
+                    ephemeral=True,
+                )
+
             if not claimed_card:
                 return await interaction.followup.send(
                     "This Player Pick was already claimed.", ephemeral=True
@@ -300,15 +306,22 @@ class PlayerPickView(discord.ui.View):
                 except Exception:
                     pass
 
-            await update_objective_progress(user_obj, ["open_pack", "claim_card"])
-            await _log_pack_catch(interaction, claimed_card, ref)
+            try:
+                await update_objective_progress(user_obj, ["open_pack", "claim_card"])
+            except Exception:
+                pass
+            try:
+                await _log_pack_catch(interaction, claimed_card, ref)
+            except Exception:
+                pass
 
             img_buf = await asyncio.to_thread(generate_card_image, claimed_card, ref)
             file = discord.File(fp=img_buf, filename=f"pick_{claimed_card.id}.png")
             ref_txt = f"\n✨ **Refractor:** {REFRACTOR_LABELS[ref]}" if ref != "NONE" else ""
+            card_id_txt = f" (`#{new_user_card.card_id}`)" if new_user_card else ""
             embed = discord.Embed(
                 title=f"🎁 {self.pack_name} — Card Claimed!",
-                description=f"You chose **{claimed_card.display_name}** ({claimed_card.ovr} OVR • {claimed_card.position})!{ref_txt}",
+                description=f"You chose **{claimed_card.display_name}**{card_id_txt} ({claimed_card.ovr} OVR • {claimed_card.position})!{ref_txt}",
                 color=discord.Color.gold() if claimed_card.ovr >= 90 else discord.Color.green(),
             )
             embed.set_image(url=f"attachment://pick_{claimed_card.id}.png")
@@ -334,7 +347,7 @@ class PlayerPickView(discord.ui.View):
         def _auto_claim():
             with transaction.atomic():
                 pending = (
-                    PendingPlayerPick.objects.select_for_update()
+                    PendingPlayerPick.objects.select_for_update(of=("self",))
                     .select_related("user")
                     .filter(id=self.pending_pick_id)
                     .first()
@@ -342,9 +355,7 @@ class PlayerPickView(discord.ui.View):
                 if not pending or pending.is_claimed:
                     return None
                 pending.is_claimed = True
-                pending.chosen_template_id = card.id
-                pending.claimed_at = timezone.now()
-                pending.save(update_fields=["is_claimed", "chosen_template", "claimed_at"])
+                pending.save(update_fields=["is_claimed"])
 
                 user = DiscordUser.objects.select_for_update().get(discord_id=pending.user_id)
                 UserCard.objects.create(owner=user, template_id=card.id, refractor=ref)
@@ -847,7 +858,7 @@ class PackCog(commands.Cog, name="Packs"):
             now = timezone.now()
             with transaction.atomic():
                 promo = (
-                    PromoCode.objects.select_for_update()
+                    PromoCode.objects.select_for_update(of=("self",))
                     .select_related("reward_card", "reward_pack", "reward_logo", "reward_manager")
                     .filter(code=code)
                     .first()

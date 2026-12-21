@@ -2486,14 +2486,14 @@ class TeamCog(commands.Cog, name="Teams"):
                     return rem, "COOLDOWN"
 
                 item = (
-                    UserOwnedLogo.objects.select_for_update()
+                    UserOwnedLogo.objects.select_for_update(of=("self",))
                     .filter(user=locked_user, logo__name__iexact=logo_name)
                     .select_related("logo")
                     .first()
                 )
                 if not item:
                     item = (
-                        UserOwnedLogo.objects.select_for_update()
+                        UserOwnedLogo.objects.select_for_update(of=("self",))
                         .filter(user=locked_user, logo__name__icontains=logo_name)
                         .select_related("logo")
                         .first()
@@ -2532,19 +2532,24 @@ class TeamCog(commands.Cog, name="Teams"):
             await UserOwnedLogo.objects.acreate(user=user, logo=logo)
             return await interaction.followup.send("❌ Spawning system unavailable.", ephemeral=True)
 
-        spawned = await spawning_cog._spawn_logo(
-            interaction.channel,
-            logo=logo,
-            dropper_id=interaction.user.id,
-            dropper_name=interaction.user.display_name or interaction.user.name,
-        )
+        try:
+            spawned = await spawning_cog._spawn_logo(
+                interaction.channel,
+                logo=logo,
+                dropper_id=interaction.user.id,
+                dropper_name=interaction.user.display_name or interaction.user.name,
+            )
+        except Exception:
+            spawned = False
+
         if spawned:
             await interaction.followup.send(
                 f"📦 {interaction.user.mention} dropped their **{logo.name}** ({logo.rarity}) club crest into the channel! Solve and claim it below!"
             )
         else:
             await UserOwnedLogo.objects.acreate(user=user, logo=logo)
-            await interaction.followup.send("❌ Failed to spawn logo in this channel.", ephemeral=True)
+            await DiscordUser.objects.filter(discord_id=user.discord_id).aupdate(last_logo_drop=None)
+            await interaction.followup.send("❌ Failed to spawn logo in this channel. Your logo has been safely returned.", ephemeral=True)
 
     @manager_group.command(name="unequip", description="Unequip your currently equipped manager")
     async def manager_unequip(self, interaction: discord.Interaction):

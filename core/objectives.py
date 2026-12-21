@@ -464,7 +464,7 @@ def claim_objective_reward(user, objective_id):
     with transaction.atomic():
         locked_user = DiscordUser.objects.select_for_update().get(discord_id=user.discord_id)
         obj = (
-            UserDailyObjective.objects.select_for_update()
+            UserDailyObjective.objects.select_for_update(of=("self",))
             .select_related("template")
             .filter(id=objective_id, user=locked_user)
             .first()
@@ -524,7 +524,7 @@ def claim_weekly_objective_reward(user, objective_id):
     with transaction.atomic():
         locked_user = DiscordUser.objects.select_for_update().get(discord_id=user.discord_id)
         obj = (
-            UserWeeklyObjective.objects.select_for_update()
+            UserWeeklyObjective.objects.select_for_update(of=("self",))
             .select_related(
                 "template",
                 "template__reward_pack",

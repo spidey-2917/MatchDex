@@ -387,7 +387,7 @@ class SBCCog(commands.Cog, name="Squad Building Challenges"):
             with transaction.atomic():
                 sbc = (
                     get_active_sbcs_queryset(now)
-                    .select_for_update()
+                    .select_for_update(of=("self",))
                     .select_related("event", "reward_card", "reward_pack")
                     .filter(id=sbc_id)
                     .first()
