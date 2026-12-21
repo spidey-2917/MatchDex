@@ -329,6 +329,29 @@ class MatchdexBot(commands.AutoShardedBot):
         self.refresh_admin_ids()
         log.info("Admins configured: %d (root: %d)", len(self.admin_ids), len(self.root_admin_ids))
 
+        # Auto-repair any legacy UserCard rows left with placeholder card_id ("TEMP" or "~...")
+        try:
+            from asgiref.sync import sync_to_async
+            from django.db.models import Q
+            from core.models import UserCard
+            from core.utils import to_base36
+
+            @sync_to_async
+            def _repair_temp_card_ids():
+                broken = list(
+                    UserCard.objects.filter(Q(card_id="TEMP") | Q(card_id__startswith="~"))
+                )
+                for uc in broken:
+                    uc.card_id = to_base36(uc.id)
+                    uc.save(update_fields=["card_id"])
+                return len(broken)
+
+            repaired = await _repair_temp_card_ids()
+            if repaired:
+                log.info("Auto-repaired %d UserCard(s) with placeholder card_id.", repaired)
+        except Exception as e:
+            log.warning("Could not run UserCard card_id repair: %s", e)
+
         # Load caches and start periodic background sync
         await self.load_blacklist_cache()
         if not self.blacklist_sync_loop.is_running():

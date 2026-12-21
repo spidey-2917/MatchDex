@@ -677,10 +677,8 @@ class PackCog(commands.Cog, name="Packs"):
                     return "no_cards", None, [], prev_total, prev_total
 
                 opened_n = len(pulls)
-                UserCard.objects.bulk_create([
-                    UserCard(owner=locked_user, template=c, refractor=ref)
-                    for c, ref in pulls
-                ])
+                for c, ref in pulls:
+                    UserCard.objects.create(owner=locked_user, template=c, refractor=ref)
 
                 if used_stash and user_pack:
                     user_pack.stash_count = F("stash_count") - opened_n

@@ -23,9 +23,27 @@ from core.models import (
 from core.settings import settings
 from core.utils import generate_card_image, roll_refractor
 from core.objectives import update_objective_progress
+from django.db.models import F
 from django.utils import timezone
 
 log = logging.getLogger("matchdex.spawn")
+
+
+async def _disable_spawn_view(view_instance, interaction_message=None, embed=None):
+    """Safely disable & remove buttons from a spawn/drop message and stop the view."""
+    for child in view_instance.children:
+        if hasattr(child, "disabled"):
+            child.disabled = True
+    view_instance.stop()
+    target_msg = getattr(view_instance, "message", None) or interaction_message
+    if target_msg:
+        try:
+            if embed is not None:
+                await target_msg.edit(embed=embed, view=None)
+            else:
+                await target_msg.edit(view=None)
+        except Exception as e:
+            log.debug("Could not edit spawn message to remove view: %s", e)
 
 
 class CatchModal(discord.ui.Modal, title="Catch Player"):
@@ -79,57 +97,74 @@ class CatchModal(discord.ui.Modal, title="Catch Player"):
 
         if guessed == actual:
             self.view_instance.caught = True
+            await interaction.response.defer()
 
-            user, _ = await DiscordUser.objects.aget_or_create(
-                discord_id=interaction.user.id,
-                defaults={"username": interaction.user.name},
-            )
-            if getattr(self.view_instance, "force_refractor", None) and self.view_instance.force_refractor != "NONE":
-                refractor = self.view_instance.force_refractor
-            else:
-                refractor = roll_refractor()
-            user_card = await UserCard.objects.acreate(
-                owner=user, template=self.card_template, refractor=refractor
-            )
-            user.cards_collected += 1
-            await user.asave()
+            try:
+                user, _ = await DiscordUser.objects.aget_or_create(
+                    discord_id=interaction.user.id,
+                    defaults={"username": interaction.user.name},
+                )
+                if getattr(self.view_instance, "force_refractor", None) and self.view_instance.force_refractor != "NONE":
+                    refractor = self.view_instance.force_refractor
+                else:
+                    refractor = roll_refractor()
+                user_card = await UserCard.objects.acreate(
+                    owner=user, template=self.card_template, refractor=refractor
+                )
+                await DiscordUser.objects.filter(discord_id=user.discord_id).aupdate(
+                    cards_collected=F("cards_collected") + 1
+                )
+            except Exception:
+                # Roll back caught lock so the card is never permanently ghosted!
+                self.view_instance.caught = False
+                log.exception("Failed to save caught card %s for user %s", self.card_template.id, interaction.user.id)
+                await interaction.followup.send(
+                    "❌ Something went wrong saving your catch — please try catching again!",
+                    ephemeral=True,
+                )
+                return
 
             refractor_note = ""
             if refractor != "NONE":
                 ref_label = dict(UserCard.REFRACTOR_CHOICES).get(refractor, refractor)
                 refractor_note = f"\n✨ **REFRACTOR PULL!** You caught a rare **{ref_label}** edition! ✨"
-            
-            # Update objectives
-            if not getattr(self.view_instance, "dropper_id", None):
-                await update_objective_progress(user, "claim_card")
-            
-            # Catch Logging (scoped strictly to this guild)
-            if interaction.guild:
-                server_settings = await ServerSettings.objects.filter(
-                    guild_id=interaction.guild_id,
-                    catch_log_channel_id__isnull=False,
-                ).afirst()
-                if server_settings and server_settings.catch_log_channel_id:
-                    log_channel = interaction.client.get_channel(server_settings.catch_log_channel_id)
-                    if log_channel and getattr(log_channel, "guild", None) and log_channel.guild.id == interaction.guild_id:
-                        log_embed = discord.Embed(
-                            title="New Card Caught!",
-                            description=f"**{interaction.user.name}** caught **{self.card_template.name}** ({self.card_template.rarity}){refractor_note}",
-                            color=discord.Color.green(),
-                            timestamp=timezone.now()
-                        )
-                        try:
-                            await log_channel.send(embed=log_embed)
-                        except discord.Forbidden:
-                            pass
 
-            await interaction.response.send_message(
+            # Immediately remove the Catch button & confirm the catch
+            await _disable_spawn_view(self.view_instance, interaction.message)
+            await interaction.followup.send(
                 f"{interaction.user.mention} You caught **{self.card_template.display_name}**! "
                 f"(#{user_card.card_id}, {self.card_template.rarity}){refractor_note}"
             )
-            if interaction.message:
-                await interaction.message.edit(view=None)
-            self.view_instance.stop()
+
+            # Secondary hooks isolated so they can never break or delay a catch
+            if not getattr(self.view_instance, "dropper_id", None):
+                try:
+                    await update_objective_progress(user, "claim_card")
+                except Exception as e:
+                    log.warning("Objective progress update failed after catch: %s", e)
+
+            # Catch Logging (scoped strictly to this guild)
+            if interaction.guild:
+                try:
+                    server_settings = await ServerSettings.objects.filter(
+                        guild_id=interaction.guild_id,
+                        catch_log_channel_id__isnull=False,
+                    ).afirst()
+                    if server_settings and server_settings.catch_log_channel_id:
+                        log_channel = interaction.client.get_channel(server_settings.catch_log_channel_id)
+                        if log_channel and getattr(log_channel, "guild", None) and log_channel.guild.id == interaction.guild_id:
+                            log_embed = discord.Embed(
+                                title="New Card Caught!",
+                                description=f"**{interaction.user.name}** caught **{self.card_template.name}** ({self.card_template.rarity}){refractor_note}",
+                                color=discord.Color.green(),
+                                timestamp=timezone.now()
+                            )
+                            try:
+                                await log_channel.send(embed=log_embed)
+                            except discord.Forbidden:
+                                pass
+                except Exception as e:
+                    log.warning("Catch log failed after catch: %s", e)
         else:
             await interaction.response.send_message(
                 f"❌ Wrong name! That's not {self.player_name.value}.",
@@ -183,6 +218,7 @@ class CatchView(discord.ui.View):
             await interaction.response.send_message(
                 f"{interaction.user.mention} RIP Bro Someone else got it !!"
             )
+            await _disable_spawn_view(self, interaction.message)
             return
             
         self.click_times[interaction.user.id] = time.time()
@@ -228,30 +264,41 @@ class SignManagerModal(discord.ui.Modal, title="Sign Manager"):
 
         if is_match:
             self.view_instance.caught = True
+            await interaction.response.defer()
 
-            user, _ = await DiscordUser.objects.aget_or_create(
-                discord_id=interaction.user.id,
-                defaults={"username": interaction.user.name},
-            )
-            owned = await UserOwnedManager.objects.acreate(
-                user=user, manager=self.manager
-            )
-            has_eq = await UserManager.objects.filter(owner=user).aexists()
-            eq_text = ""
-            if not has_eq:
-                await UserManager.objects.acreate(owner=user, manager=self.manager)
-                eq_text = " (Auto-equipped as your active manager!)"
+            try:
+                user, _ = await DiscordUser.objects.aget_or_create(
+                    discord_id=interaction.user.id,
+                    defaults={"username": interaction.user.name},
+                )
+                await UserOwnedManager.objects.acreate(
+                    user=user, manager=self.manager
+                )
+                has_eq = await UserManager.objects.filter(owner=user).aexists()
+                eq_text = ""
+                if not has_eq:
+                    await UserManager.objects.acreate(owner=user, manager=self.manager)
+                    eq_text = " (Auto-equipped as your active manager!)"
+            except Exception:
+                self.view_instance.caught = False
+                log.exception("Failed to save signed manager %s for user %s", self.manager.id, interaction.user.id)
+                await interaction.followup.send(
+                    "❌ Something went wrong signing this manager — please try again!",
+                    ephemeral=True,
+                )
+                return
 
-            if not getattr(self.view_instance, "dropper_id", None):
-                await update_objective_progress(user, "claim_card")
-
+            await _disable_spawn_view(self.view_instance, interaction.message)
             prem_tag = " • ⭐ **PREMIUM**" if getattr(self.manager, "category", "DEFAULT") == "PREMIUM" else ""
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"👔 {interaction.user.mention} successfully signed **{self.manager.name}** ({self.manager.rarity}{prem_tag})!{eq_text}"
             )
-            if interaction.message:
-                await interaction.message.edit(view=None)
-            self.view_instance.stop()
+
+            if not getattr(self.view_instance, "dropper_id", None):
+                try:
+                    await update_objective_progress(user, "claim_card")
+                except Exception as e:
+                    log.warning("Objective update failed after manager sign: %s", e)
         else:
             await interaction.response.send_message(
                 f"❌ Wrong manager name! That's not {self.manager_name.value}.",
@@ -295,6 +342,7 @@ class SignManagerView(discord.ui.View):
             await interaction.response.send_message(
                 f"{interaction.user.mention} Someone else already signed this manager!", ephemeral=True
             )
+            await _disable_spawn_view(self, interaction.message)
             return
         await interaction.response.send_modal(SignManagerModal(self.manager, self))
 
@@ -348,30 +396,41 @@ class ClaimLogoModal(discord.ui.Modal, title="Claim Club Crest"):
 
         if is_match:
             self.view_instance.caught = True
+            await interaction.response.defer()
 
-            user, _ = await DiscordUser.objects.aget_or_create(
-                discord_id=interaction.user.id,
-                defaults={"username": interaction.user.name},
-            )
-            owned = await UserOwnedLogo.objects.acreate(
-                user=user, logo=self.logo
-            )
-            has_eq = await UserLogo.objects.filter(owner=user).aexists()
-            eq_text = ""
-            if not has_eq:
-                await UserLogo.objects.acreate(owner=user, logo=self.logo)
-                eq_text = " (Auto-equipped as your active crest!)"
+            try:
+                user, _ = await DiscordUser.objects.aget_or_create(
+                    discord_id=interaction.user.id,
+                    defaults={"username": interaction.user.name},
+                )
+                await UserOwnedLogo.objects.acreate(
+                    user=user, logo=self.logo
+                )
+                has_eq = await UserLogo.objects.filter(owner=user).aexists()
+                eq_text = ""
+                if not has_eq:
+                    await UserLogo.objects.acreate(owner=user, logo=self.logo)
+                    eq_text = " (Auto-equipped as your active crest!)"
+            except Exception:
+                self.view_instance.caught = False
+                log.exception("Failed to save claimed logo %s for user %s", self.logo.id, interaction.user.id)
+                await interaction.followup.send(
+                    "❌ Something went wrong claiming this crest — please try again!",
+                    ephemeral=True,
+                )
+                return
 
-            if not getattr(self.view_instance, "dropper_id", None):
-                await update_objective_progress(user, "claim_card")
-
+            await _disable_spawn_view(self.view_instance, interaction.message)
             prem_tag = " • ⭐ **PREMIUM**" if getattr(self.logo, "category", "DEFAULT") == "PREMIUM" else ""
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"🛡️ {interaction.user.mention} successfully claimed the **{self.logo.name}** crest ({self.logo.rarity}{prem_tag})!{eq_text}"
             )
-            if interaction.message:
-                await interaction.message.edit(view=None)
-            self.view_instance.stop()
+
+            if not getattr(self.view_instance, "dropper_id", None):
+                try:
+                    await update_objective_progress(user, "claim_card")
+                except Exception as e:
+                    log.warning("Objective update failed after logo claim: %s", e)
         else:
             await interaction.response.send_message(
                 f"❌ Wrong club name! That's not {self.club_name.value}.",
@@ -427,6 +486,7 @@ class ClaimLogoView(discord.ui.View):
             await interaction.response.send_message(
                 f"{interaction.user.mention} Someone else already claimed this crest!", ephemeral=True
             )
+            await _disable_spawn_view(self, interaction.message)
             return
         if self.dropper_id and interaction.user.id == self.dropper_id:
             await interaction.response.send_message(
@@ -482,53 +542,66 @@ class DroppedCatchModal(discord.ui.Modal, title="Catch Dropped Card"):
 
         if guessed == actual:
             self.view_instance.caught = True
+            await interaction.response.defer()
 
-            catcher, _ = await DiscordUser.objects.aget_or_create(
-                discord_id=interaction.user.id,
-                defaults={"username": interaction.user.name},
-            )
+            try:
+                catcher, _ = await DiscordUser.objects.aget_or_create(
+                    discord_id=interaction.user.id,
+                    defaults={"username": interaction.user.name},
+                )
 
-            # Transfer ownership atomically verifying dropper still owns the card
-            @sync_to_async
-            def transfer_card():
-                from django.db import transaction
-                from core.models import UserCard, DiscordUser, FavouriteCard
-                with transaction.atomic():
-                    uc = UserCard.objects.select_for_update().select_related("template", "owner").filter(
-                        id=self.user_card.id
-                    ).first()
-                    if not uc or uc.owner_id != self.view_instance.dropper.discord_id:
-                        return None
-                    old_owner = DiscordUser.objects.select_for_update().filter(discord_id=uc.owner_id).first()
-                    catcher_locked = DiscordUser.objects.select_for_update().get(discord_id=catcher.discord_id)
-                    uc.owner = catcher_locked
-                    uc.traded_by = old_owner
-                    uc.save(update_fields=["owner", "traded_by"])
-                    if old_owner:
-                        FavouriteCard.objects.filter(owner=old_owner, card=uc).delete()
-                        old_owner.cards_collected = max(0, old_owner.cards_collected - 1)
-                        old_owner.save(update_fields=["cards_collected"])
-                    catcher_locked.cards_collected += 1
-                    catcher_locked.save(update_fields=["cards_collected"])
-                    return uc
+                # Transfer ownership atomically verifying dropper still owns the card
+                @sync_to_async
+                def transfer_card():
+                    from django.db import transaction
+                    from core.models import UserCard, DiscordUser, FavouriteCard
+                    with transaction.atomic():
+                        uc = UserCard.objects.select_for_update().select_related("template", "owner").filter(
+                            id=self.user_card.id
+                        ).first()
+                        if not uc or uc.owner_id != self.view_instance.dropper.discord_id:
+                            return None
+                        old_owner = DiscordUser.objects.select_for_update().filter(discord_id=uc.owner_id).first()
+                        catcher_locked = DiscordUser.objects.select_for_update().get(discord_id=catcher.discord_id)
+                        uc.owner = catcher_locked
+                        uc.traded_by = old_owner
+                        uc.save(update_fields=["owner", "traded_by"])
+                        if old_owner:
+                            FavouriteCard.objects.filter(owner=old_owner, card=uc).delete()
+                            old_owner.cards_collected = max(0, old_owner.cards_collected - 1)
+                            old_owner.save(update_fields=["cards_collected"])
+                        catcher_locked.cards_collected += 1
+                        catcher_locked.save(update_fields=["cards_collected"])
+                        return uc
 
-            updated_card = await transfer_card()
+                updated_card = await transfer_card()
+            except Exception:
+                self.view_instance.caught = False
+                log.exception("Failed to transfer dropped card %s to %s", self.user_card.id, interaction.user.id)
+                await interaction.followup.send(
+                    "❌ Something went wrong transferring this drop — please try again!",
+                    ephemeral=True,
+                )
+                return
+
             if not updated_card:
                 if hasattr(self.view_instance.cog, "active_dropped_cards"):
                     self.view_instance.cog.active_dropped_cards.discard(self.user_card.id)
-                await interaction.response.send_message(
+                await _disable_spawn_view(self.view_instance, interaction.message)
+                await interaction.followup.send(
                     "❌ This dropped card is no longer available (it was moved or removed).",
                     ephemeral=True,
                 )
                 return
 
             from core.utils import clear_card_from_lineups
-            await clear_card_from_lineups(updated_card.id)
+            try:
+                await clear_card_from_lineups(updated_card.id)
+            except Exception as e:
+                log.warning("Lineup cleanup failed after drop catch: %s", e)
 
             if hasattr(self.view_instance.cog, "active_dropped_cards"):
                 self.view_instance.cog.active_dropped_cards.discard(self.user_card.id)
-
-            await update_objective_progress(catcher, "claim_card")
 
             dropper_raw = (
                 getattr(self.view_instance, "dropper_name", None)
@@ -549,17 +622,22 @@ class DroppedCatchModal(discord.ui.Modal, title="Catch Dropped Card"):
             if updated_card.upgrade_tier and updated_card.upgrade_tier != "NONE":
                 tier_note = f" [{updated_card.upgrade_tier}]"
 
-            await interaction.response.send_message(
+            target_msg = getattr(self.view_instance, "message", None) or interaction.message
+            embed = target_msg.embeds[0] if (target_msg and target_msg.embeds) else None
+            if embed:
+                embed.description = f"✅ Successfully caught and claimed by **{interaction.user.display_name}**!"
+                embed.color = discord.Color.green()
+            await _disable_spawn_view(self.view_instance, interaction.message, embed=embed)
+
+            await interaction.followup.send(
                 f"🎉 {interaction.user.mention} caught **{updated_card.template.display_name}**{tier_note} "
                 f"(#{updated_card.card_id}, {updated_card.template.rarity}) dropped by **{dropper_name}**!{ref_note}"
             )
-            if interaction.message:
-                embed = interaction.message.embeds[0] if interaction.message.embeds else None
-                if embed:
-                    embed.description = f"✅ Successfully caught and claimed by **{interaction.user.display_name}**!"
-                    embed.color = discord.Color.green()
-                await interaction.message.edit(embed=embed, view=None)
-            self.view_instance.stop()
+
+            try:
+                await update_objective_progress(catcher, "claim_card")
+            except Exception as e:
+                log.warning("Objective update failed after dropped catch: %s", e)
         else:
             await interaction.response.send_message(
                 f"❌ Wrong name! That's not {self.player_name.value}.",
@@ -613,6 +691,7 @@ class DroppedCatchView(discord.ui.View):
             await interaction.response.send_message(
                 f"{interaction.user.mention} Someone else already caught this card!", ephemeral=True
             )
+            await _disable_spawn_view(self, interaction.message)
             return
 
         if interaction.user.id == self.dropper.discord_id:
@@ -942,7 +1021,8 @@ class SpawningCog(commands.Cog, name="Spawning"):
             return
 
         image_buffer = await asyncio.to_thread(generate_card_image, card)
-        file = discord.File(fp=image_buffer, filename=f"{card.name}.png")
+        safe_fn = f"card_{card.id}.png"
+        file = discord.File(fp=image_buffer, filename=safe_fn)
 
         # Pick a random spawn message from config
         spawn_text = random.choice(settings.spawn_messages)
@@ -951,7 +1031,7 @@ class SpawningCog(commands.Cog, name="Spawning"):
             title=spawn_text,
             description="Click the button below to catch it!",
         )
-        embed.set_image(url=f"attachment://{card.name}.png")
+        embed.set_image(url=f"attachment://{safe_fn}")
         embed.set_footer(text=f"Rarity: {card.rarity} | Position: {card.position}")
 
         view = CatchView(card)
@@ -1093,7 +1173,8 @@ class SpawningCog(commands.Cog, name="Spawning"):
         image_buffer = await asyncio.to_thread(
             generate_card_image, dropped_card.template, dropped_card.refractor
         )
-        file = discord.File(fp=image_buffer, filename=f"{dropped_card.template.name}.png")
+        safe_drop_fn = f"drop_{dropped_card.id}.png"
+        file = discord.File(fp=image_buffer, filename=safe_drop_fn)
 
         ref_desc = ""
         if dropped_card.refractor and dropped_card.refractor != "NONE":
@@ -1107,14 +1188,14 @@ class SpawningCog(commands.Cog, name="Spawning"):
             description=f"A **{dropped_card.template.display_name}**{tier_desc} was dropped into the channel! Click below to catch it and claim it!{ref_desc}",
             color=discord.Color.gold(),
         )
-        embed.set_image(url=f"attachment://{dropped_card.template.name}.png")
+        embed.set_image(url=f"attachment://{safe_drop_fn}")
         embed.set_footer(
             text=f"Dropped by {interaction.user.name} | Rarity: {dropped_card.template.rarity} | Position: {dropped_card.template.position} | OVR: {dropped_card.template.ovr}"
         )
 
         dropper_display = interaction.user.display_name or interaction.user.name
         view = DroppedCatchView(dropped_card, user, self, dropper_name=dropper_display)
-        msg = await interaction.followup.send(file=file, embed=embed, view=view)
+        msg = await interaction.followup.send(file=file, embed=embed, view=view, wait=True)
         view.message = msg
 
 

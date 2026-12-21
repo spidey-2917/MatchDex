@@ -23,7 +23,7 @@ class TypedModel(models.Model):
 
 
 def generate_short_id():
-    return "TEMP"
+    return f"~{uuid.uuid4().hex[:7]}"
 
 
 class DiscordUser(TypedModel):
@@ -207,10 +207,10 @@ class UserCard(TypedModel):
 
     def save(self, *args, **kwargs):
         is_new = self.pk is None
-        if not self.card_id:
-            self.card_id = "TEMP"
+        if not self.card_id or self.card_id == "TEMP":
+            self.card_id = generate_short_id()
         super().save(*args, **kwargs)
-        if is_new and (not self.card_id or self.card_id == "TEMP"):
+        if is_new and (not self.card_id or self.card_id == "TEMP" or self.card_id.startswith("~")):
             from core.utils import to_base36
             self.card_id = to_base36(self.id)
             super().save(update_fields=["card_id"])
