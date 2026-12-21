@@ -58,7 +58,7 @@ class Command(BaseCommand):
 
         @sync_to_async
         def get_all_users():
-            return list(DiscordUser.objects.all())
+            return list(DiscordUser.objects.filter(dms_enabled=True))
 
         users = await get_all_users()
         self.stdout.write(f"Found {len(users)} registered users in the database.")

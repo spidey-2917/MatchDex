@@ -164,12 +164,14 @@ async def _check_referral_milestone(bot, user_discord_id: int, total_packs_opene
                     logo=milestone.logo,
                     manager=milestone.manager,
                 )
-            return inviter.discord_id, user.username, completed_count, milestone.reward_label, auto_granted_text
+            return inviter.discord_id, user.username, completed_count, milestone.reward_label, auto_granted_text, bool(inviter.dms_enabled)
 
     res = await _complete()
     if not res:
         return
-    inviter_discord_id, invitee_name, completed_count, reward_label, auto_granted_text = res
+    inviter_discord_id, invitee_name, completed_count, reward_label, auto_granted_text, dms_on = res
+    if not dms_on:
+        return
     try:
         inviter_discord = await bot.fetch_user(inviter_discord_id)
         if auto_granted_text:

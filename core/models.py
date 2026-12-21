@@ -57,6 +57,11 @@ class DiscordUser(TypedModel):
     has_completed_tutorial = models.BooleanField(default=False)
     last_card_drop = models.DateTimeField(null=True, blank=True)
     last_logo_drop = models.DateTimeField(null=True, blank=True)
+    last_manager_drop = models.DateTimeField(null=True, blank=True)
+    dms_enabled = models.BooleanField(
+        default=True,
+        help_text="Whether the bot may send DM notifications to this user",
+    )
 
     # Progression: XP & Daily Streak
     xp = models.PositiveIntegerField(default=0, db_index=True)

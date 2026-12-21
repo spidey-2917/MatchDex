@@ -2627,6 +2627,98 @@ class TeamCog(commands.Cog, name="Teams"):
         view.add_item(ManagerChangeSelect(user, owned, eq_id))
         await interaction.followup.send("👔 **Select a manager to equip:**", view=view, ephemeral=True)
 
+    @manager_group.command(name="drop", description="Drop an owned manager into the channel for someone else to sign")
+    @app_commands.describe(manager_name="Name of the manager from your collection to drop")
+    @app_commands.autocomplete(manager_name=owned_manager_autocomplete)
+    async def manager_drop(self, interaction: discord.Interaction, manager_name: str):
+        if not interaction.channel or not isinstance(interaction.channel, discord.abc.Messageable):
+            return await interaction.response.send_message("This command can only be used in a text channel.", ephemeral=True)
+
+        await interaction.response.defer(ephemeral=False)
+        user, _ = await DiscordUser.objects.aget_or_create(
+            discord_id=interaction.user.id, defaults={"username": interaction.user.name}
+        )
+
+        @sync_to_async
+        def process_drop():
+            now = timezone.now()
+            with transaction.atomic():
+                locked_user = DiscordUser.objects.select_for_update().get(discord_id=user.discord_id)
+                if locked_user.last_manager_drop and now < locked_user.last_manager_drop + timedelta(hours=1):
+                    rem = (locked_user.last_manager_drop + timedelta(hours=1)) - now
+                    return rem, "COOLDOWN"
+
+                item = (
+                    UserOwnedManager.objects.select_for_update(of=("self",))
+                    .filter(user=locked_user, manager__name__iexact=manager_name)
+                    .select_related("manager")
+                    .first()
+                )
+                if not item:
+                    item = (
+                        UserOwnedManager.objects.select_for_update(of=("self",))
+                        .filter(user=locked_user, manager__name__icontains=manager_name)
+                        .select_related("manager")
+                        .first()
+                    )
+                if not item:
+                    return None, "NOT_OWNED"
+
+                um = UserManager.objects.filter(owner=locked_user, manager=item.manager).first()
+                owned_count = UserOwnedManager.objects.filter(user=locked_user, manager=item.manager).count()
+                if um and owned_count <= 1:
+                    return None, "IS_EQUIPPED"
+
+                target_mgr = item.manager
+                item.delete()
+                locked_user.last_manager_drop = now
+                locked_user.save(update_fields=["last_manager_drop"])
+                return target_mgr, "OK"
+
+        mgr, status = await process_drop()
+        if status == "COOLDOWN":
+            mins = max(1, int(mgr.total_seconds()) // 60)
+            return await interaction.followup.send(
+                f"⏳ You can only drop a manager once per hour! Try again in **{mins}m**.",
+                ephemeral=True,
+            )
+        if status == "NOT_OWNED":
+            return await interaction.followup.send(
+                f"❌ You do not own the manager **{manager_name}** in your collection!", ephemeral=True
+            )
+        if status == "IS_EQUIPPED":
+            return await interaction.followup.send(
+                f"❌ **{manager_name}** is currently equipped as your active manager! Use `/manager unequip` first before dropping.",
+                ephemeral=True,
+            )
+
+        spawning_cog = interaction.client.get_cog("Spawning")
+        if not spawning_cog:
+            await UserOwnedManager.objects.acreate(user=user, manager=mgr)
+            await DiscordUser.objects.filter(discord_id=user.discord_id).aupdate(last_manager_drop=None)
+            return await interaction.followup.send("❌ Spawning system unavailable.", ephemeral=True)
+
+        try:
+            spawned = await spawning_cog._spawn_manager(
+                interaction.channel,
+                manager=mgr,
+                dropper_id=interaction.user.id,
+                dropper_name=interaction.user.display_name or interaction.user.name,
+            )
+        except Exception:
+            spawned = False
+
+        if spawned:
+            await interaction.followup.send(
+                f"📦 {interaction.user.mention} dropped their **{mgr.name}** ({mgr.rarity}) manager into the channel! Solve and sign them below!"
+            )
+        else:
+            await UserOwnedManager.objects.acreate(user=user, manager=mgr)
+            await DiscordUser.objects.filter(discord_id=user.discord_id).aupdate(last_manager_drop=None)
+            await interaction.followup.send(
+                "❌ Failed to spawn manager in this channel. Your manager has been safely returned.", ephemeral=True
+            )
+
     # ── /dupes Command ──────────────────────────────────────────
     @app_commands.command(name="dupes", description="Show your amount of duplicate copies for a card")
     @app_commands.describe(card="Card name to check duplicates for")

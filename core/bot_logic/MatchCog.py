@@ -260,7 +260,7 @@ async def check_and_grant_sim_milestones(
                 discord_id=discord_id
             ).first()
             if not locked_user:
-                return []
+                return [], False
             milestones = list(
                 SimTrophyMilestone.objects.filter(
                     is_active=True, required_trophies__lte=new_trophies
@@ -270,7 +270,7 @@ async def check_and_grant_sim_milestones(
                 .order_by("required_trophies")
             )
             if not milestones:
-                return []
+                return [], bool(locked_user.dms_enabled)
             already_ids = set(
                 UserSimTrophyMilestoneClaim.objects.filter(
                     user=locked_user, season_id=season_id
@@ -297,10 +297,10 @@ async def check_and_grant_sim_milestones(
                     already_ids.add(ms.id)
                 except IntegrityError:
                     pass
-            return granted
+            return granted, bool(locked_user.dms_enabled)
 
-    awarded = await _grant_crossed()
-    if awarded and bot:
+    awarded, dms_on = await _grant_crossed()
+    if awarded and dms_on and bot:
         try:
             discord_user = bot.get_user(discord_id) or await bot.fetch_user(discord_id)
             if discord_user:
@@ -2790,6 +2790,8 @@ class MatchCog(commands.Cog, name="Matches"):
 
                 sp1.trophies += change_a
                 sp2.trophies += change_b
+                p1_trophies = sp1.trophies
+                p2_trophies = sp2.trophies
 
                 await sp1.asave()
                 await sp2.asave()
@@ -2878,12 +2880,35 @@ class MatchCog(commands.Cog, name="Matches"):
                 except discord.HTTPException:
                     pass
             else:
-                embed.add_field(name="Result", value=result_txt, inline=False)
+                # Rebuild Full Time V1 header with updated post-match trophies & score
+                embed.title = f"🏟️ MatchDex Quick Sim{mode_tag} — Full Time!"
+                embed.color = discord.Color.dark_grey()
+                embed.description = (
+                    f"## {p1.display_name} ({p1_trophies} 🏆)  ` {s1} - {s2} `  ({p2_trophies} 🏆) {p2.display_name}\n"
+                    f"> **🏁 FULL TIME** • **FULL TIME**\n\n"
+                    f"🛡️ Crests: {p1_crest_txt} ─ {p2_crest_txt}\n"
+                    f"👔 Managers: {p1_mgr_txt} ─ {p2_mgr_txt}\n"
+                    f"📋 Strategies: **{home.display_name}** [{format_tactic_badge(home.tactic)}] ─ [{format_tactic_badge(away.tactic)}] **{away.display_name}**"
+                )
+                safe_result = result_txt if len(result_txt) <= 1024 else (result_txt[:1020] + "...")
+                embed.add_field(name="Result", value=safe_result, inline=False)
                 stats_view = MatchStatsButtonView(box_score_embed)
                 try:
                     await msg.edit(embed=embed, view=stats_view)
-                except discord.HTTPException:
-                    pass
+                except discord.HTTPException as exc:
+                    print(f"[MatchCog] V1 full-time embed edit failed: {exc}")
+                    try:
+                        fallback_emb = discord.Embed(
+                            title=f"🏟️ MatchDex Quick Sim{mode_tag} — Full Time!",
+                            description=(
+                                f"## {p1.display_name} ({p1_trophies} 🏆)  ` {s1} - {s2} `  ({p2_trophies} 🏆) {p2.display_name}\n\n"
+                                f"{safe_result}"
+                            ),
+                            color=discord.Color.gold(),
+                        )
+                        await ch.send(embed=fallback_emb, view=stats_view)
+                    except Exception:
+                        pass
 
         finally:
             ACTIVE_QUICKSIMS.pop(p1.id, None)

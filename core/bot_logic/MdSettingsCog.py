@@ -703,6 +703,42 @@ class MdSettingsCog(commands.Cog, name="Settings"):
                 ephemeral=True
             )
 
+    @md_group.command(
+        name="dms",
+        description="Turn MatchDex bot DM notifications On or Off (On by default)",
+    )
+    @app_commands.describe(status="Choose On or Off (leave blank to toggle)")
+    @app_commands.choices(
+        status=[
+            app_commands.Choice(name="🔔 On (Receive Bot DMs)", value="on"),
+            app_commands.Choice(name="🔕 Off (Mute Bot DMs)", value="off"),
+        ]
+    )
+    async def dms(self, interaction: discord.Interaction, status: str | None = None):
+        db_user, _ = await DiscordUser.objects.aget_or_create(
+            discord_id=interaction.user.id,
+            defaults={"username": interaction.user.name},
+        )
+        if status == "on":
+            db_user.dms_enabled = True
+        elif status == "off":
+            db_user.dms_enabled = False
+        else:
+            db_user.dms_enabled = not db_user.dms_enabled
+        await db_user.asave(update_fields=["dms_enabled"])
+
+        if db_user.dms_enabled:
+            await interaction.response.send_message(
+                "🔔 Bot DMs are now **ON**. You will receive DM notifications for ELO milestones, referrals, and announcements.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                "🔕 Bot DMs are now **OFF**. MatchDex will no longer send you automated DM notifications.\n"
+                "*(You will still receive all rewards automatically in-game!)*",
+                ephemeral=True,
+            )
+
     @md_group.command(name="invite", description="View your referral invite code and milestones")
     async def invite(self, interaction: discord.Interaction):
         user, _ = await DiscordUser.objects.aget_or_create(

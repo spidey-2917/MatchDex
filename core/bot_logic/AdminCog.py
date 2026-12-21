@@ -2168,7 +2168,7 @@ class AdminCog(commands.Cog, name="Admin"):
                 await btn_interaction.response.edit_message(content="Starting mass DM in the background...", view=self)
                 
                 async def do_mass_dm():
-                    users = await sync_to_async(list)(DiscordUser.objects.values_list('discord_id', flat=True))
+                    users = await sync_to_async(list)(DiscordUser.objects.filter(dms_enabled=True).values_list('discord_id', flat=True))
                     success = 0
                     failed = 0
                     for uid in users:

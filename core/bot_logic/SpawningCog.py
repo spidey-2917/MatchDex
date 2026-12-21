@@ -307,9 +307,10 @@ class SignManagerModal(discord.ui.Modal, title="Sign Manager"):
 
 
 class SignManagerView(discord.ui.View):
-    def __init__(self, manager):
+    def __init__(self, manager, dropper_id: int | None = None):
         super().__init__(timeout=300)
         self.manager = manager
+        self.dropper_id = dropper_id
         self.caught = False
         self.message = None
 
@@ -322,11 +323,22 @@ class SignManagerView(discord.ui.View):
     async def on_timeout(self):
         for child in self.children:
             child.disabled = True
+        if not self.caught and self.dropper_id:
+            try:
+                dropper_db = await DiscordUser.objects.filter(discord_id=self.dropper_id).afirst()
+                if dropper_db:
+                    await UserOwnedManager.objects.acreate(user=dropper_db, manager=self.manager)
+            except Exception:
+                pass
         if self.message and not self.caught:
             try:
                 embed = self.message.embeds[0] if self.message.embeds else None
                 if embed:
-                    embed.description = "🏃💨 **Too slow!** The manager signed with another club..."
+                    embed.description = (
+                        f"⏰ Nobody signed the manager in time! **{self.manager.name}** was returned to <@{self.dropper_id}>."
+                        if self.dropper_id
+                        else "🏃💨 **Too slow!** The manager signed with another club..."
+                    )
                     embed.color = discord.Color.red()
                     await self.message.edit(embed=embed, view=None)
             except discord.NotFound:
@@ -343,6 +355,11 @@ class SignManagerView(discord.ui.View):
                 f"{interaction.user.mention} Someone else already signed this manager!", ephemeral=True
             )
             await _disable_spawn_view(self, interaction.message)
+            return
+        if self.dropper_id and interaction.user.id == self.dropper_id:
+            await interaction.response.send_message(
+                "❌ You dropped this manager! You cannot sign your own drop.", ephemeral=True
+            )
             return
         await interaction.response.send_modal(SignManagerModal(self.manager, self))
 
@@ -707,6 +724,7 @@ class SpawningCog(commands.Cog, name="Spawning"):
         self.bot = bot
         self.message_counts: dict[int, int] = {}
         self.last_spawn_time: dict[int, float] = {}
+        self.last_special_spawn_time: dict[int, float] = {}
         self.spawn_thresholds: dict[int, int] = {}
         self.enabled_guilds: set[int] = set()
         self.active_dropped_cards: set[int] = set()
@@ -802,7 +820,7 @@ class SpawningCog(commands.Cog, name="Spawning"):
 
         await self._spawn_random_entity(channel)
 
-    async def _spawn_manager(self, channel: discord.TextChannel, manager=None, rarity=None) -> bool:
+    async def _spawn_manager(self, channel: discord.TextChannel, manager=None, rarity=None, dropper_id: int | None = None, dropper_name: str | None = None) -> bool:
         """Spawn a catchable Manager with rarity weighting. Returns True if spawned successfully."""
         if not channel or not getattr(channel, "guild", None):
             return False
@@ -865,6 +883,8 @@ class SpawningCog(commands.Cog, name="Spawning"):
             value=f"**{pref_t}** (+{manager.tactic_boost_pct}% {manager.tactic_boost_type})",
             inline=True
         )
+        if dropper_name:
+            embed.set_footer(text=f"Dropped by {dropper_name} | Rarity: {manager.rarity}")
 
         file = None
         if manager.image:
@@ -885,7 +905,7 @@ class SpawningCog(commands.Cog, name="Spawning"):
             except Exception as e:
                 log.warning(f"Failed to generate manager image: {e}")
 
-        view = SignManagerView(manager)
+        view = SignManagerView(manager, dropper_id=dropper_id)
         try:
             if file:
                 msg = await channel.send(file=file, embed=embed, view=view)
@@ -993,17 +1013,24 @@ class SpawningCog(commands.Cog, name="Spawning"):
     async def _spawn_random_entity(self, channel: discord.TextChannel):
         """
         Spawns a random entity:
-        - 0.75% Manager
-        - 0.75% Logo
-        - 98.5% Card
+        - 0.4% Manager (with 1-hour per-guild special spawn cooldown)
+        - 0.4% Logo    (with 1-hour per-guild special spawn cooldown)
+        - 99.2% Card
         """
-        roll = random.randint(1, 1000)
-        if roll <= 7:
-            if await self._spawn_manager(channel):
-                return
-        elif roll <= 15:
-            if await self._spawn_logo(channel):
-                return
+        guild_id = channel.guild.id if getattr(channel, "guild", None) else 0
+        now = time.time()
+        special_cd_ok = (now - self.last_special_spawn_time.get(guild_id, 0.0)) >= 3600.0
+
+        if special_cd_ok:
+            roll = random.randint(1, 1000)
+            if roll <= 4:
+                if await self._spawn_manager(channel):
+                    self.last_special_spawn_time[guild_id] = now
+                    return
+            elif roll <= 8:
+                if await self._spawn_logo(channel):
+                    self.last_special_spawn_time[guild_id] = now
+                    return
 
         await self._spawn_card(channel)
 
