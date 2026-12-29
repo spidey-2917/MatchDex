@@ -172,34 +172,14 @@ class MatchdexBot(commands.AutoShardedBot):
 
     # ── Blacklist cache & verification ─────────────────────────
     async def is_user_blacklisted(self, user_id: int) -> bool:
-        if user_id in self.blacklisted_users:
-            return True
-        now = time.time()
-        if now - self._user_check_cache.get(user_id, 0) < 30:
-            return False
-        self._user_check_cache[user_id] = now
-        from core.models import Blacklist
-        exists = await Blacklist.objects.filter(target_id=user_id, type="USER").aexists()
-        if exists:
-            self.blacklisted_users.add(user_id)
-            return True
-        return False
+        # Pure O(1) in-memory check (populated on boot & synced every 30s)
+        # Avoids per-interaction DB yields that caused catch race conditions!
+        return user_id in self.blacklisted_users
 
     async def is_guild_blacklisted(self, guild_id: int | None) -> bool:
         if not guild_id:
             return False
-        if guild_id in self.blacklisted_guilds:
-            return True
-        now = time.time()
-        if now - self._guild_check_cache.get(guild_id, 0) < 30:
-            return False
-        self._guild_check_cache[guild_id] = now
-        from core.models import Blacklist
-        exists = await Blacklist.objects.filter(target_id=guild_id, type="GUILD").aexists()
-        if exists:
-            self.blacklisted_guilds.add(guild_id)
-            return True
-        return False
+        return guild_id in self.blacklisted_guilds
 
     async def load_blacklist_cache(self):
         from asgiref.sync import sync_to_async

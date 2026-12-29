@@ -265,25 +265,27 @@ def _sync_check_daily_streak_completion(locked_user: DiscordUser, day_date) -> d
         ).exists()
         if not already:
             try:
-                UserStreakClaim.objects.create(
-                    user=locked_user,
-                    milestone=milestone,
-                    cycle_id=locked_user.streak_cycle_id,
-                )
-                r_txt = grant_reward(
-                    locked_user,
-                    milestone.reward_type,
-                    amount=milestone.amount,
-                    pack=milestone.pack,
-                    card=milestone.card,
-                    logo=milestone.logo,
-                    manager=milestone.manager,
-                )
-                xp_res = _sync_award_user_xp(locked_user, milestone.xp_bonus)
+                with transaction.atomic():
+                    UserStreakClaim.objects.create(
+                        user=locked_user,
+                        milestone=milestone,
+                        cycle_id=locked_user.streak_cycle_id,
+                    )
+                    r_txt = grant_reward(
+                        locked_user,
+                        milestone.reward_type,
+                        amount=milestone.amount,
+                        pack=milestone.pack,
+                        card=milestone.card,
+                        logo=milestone.logo,
+                        manager=milestone.manager,
+                    )
+                    xp_res = _sync_award_user_xp(locked_user, milestone.xp_bonus)
                 result["milestone_name"] = milestone.name
                 result["milestone_reward_text"] = r_txt
                 result["milestone_xp"] = milestone.xp_bonus
                 result["milestone_pass_levels"] = xp_res["newly_unlocked_levels"]
+                result["milestone_season_xp"] = xp_res["season_xp"]
             except IntegrityError:
                 pass
 
@@ -499,16 +501,20 @@ def claim_objective_reward(user, objective_id):
         streak_info = _sync_check_daily_streak_completion(locked_user, obj.date)
 
         unlocked_levels = list(xp_res["newly_unlocked_levels"])
-        if streak_info and streak_info.get("milestone_pass_levels"):
-            for lv in streak_info["milestone_pass_levels"]:
-                if lv not in unlocked_levels:
-                    unlocked_levels.append(lv)
+        final_season_xp = xp_res["season_xp"]
+        if streak_info:
+            if streak_info.get("milestone_pass_levels"):
+                for lv in streak_info["milestone_pass_levels"]:
+                    if lv not in unlocked_levels:
+                        unlocked_levels.append(lv)
+            if streak_info.get("milestone_season_xp"):
+                final_season_xp = streak_info["milestone_season_xp"]
 
         return {
             "reward_text": reward_text,
             "xp_awarded": xp_gain,
             "total_xp": locked_user.xp,
-            "season_xp": xp_res["season_xp"],
+            "season_xp": final_season_xp,
             "season_name": xp_res["season_name"],
             "newly_unlocked_levels": sorted(unlocked_levels),
             "streak_info": streak_info,
@@ -660,18 +666,19 @@ def claim_starpass_rewards(
             # Free track
             if tier.free_reward_type != "NONE" and (tier.id, "FREE") not in existing_claims:
                 try:
-                    UserStarPassClaim.objects.create(
-                        user_pass=usp, tier=tier, track="FREE"
-                    )
-                    r_txt = grant_reward(
-                        locked_user,
-                        tier.free_reward_type,
-                        amount=tier.free_amount,
-                        pack=tier.free_pack,
-                        card=tier.free_card,
-                        logo=tier.free_logo,
-                        manager=tier.free_manager,
-                    )
+                    with transaction.atomic():
+                        UserStarPassClaim.objects.create(
+                            user_pass=usp, tier=tier, track="FREE"
+                        )
+                        r_txt = grant_reward(
+                            locked_user,
+                            tier.free_reward_type,
+                            amount=tier.free_amount,
+                            pack=tier.free_pack,
+                            card=tier.free_card,
+                            logo=tier.free_logo,
+                            manager=tier.free_manager,
+                        )
                     claimed_lines.append(f"Lv.{tier.level} (Free): {r_txt}")
                     existing_claims.add((tier.id, "FREE"))
                     if not claim_all:
@@ -686,18 +693,19 @@ def claim_starpass_rewards(
                 and (tier.id, "PREMIUM") not in existing_claims
             ):
                 try:
-                    UserStarPassClaim.objects.create(
-                        user_pass=usp, tier=tier, track="PREMIUM"
-                    )
-                    r_txt = grant_reward(
-                        locked_user,
-                        tier.premium_reward_type,
-                        amount=tier.premium_amount,
-                        pack=tier.premium_pack,
-                        card=tier.premium_card,
-                        logo=tier.premium_logo,
-                        manager=tier.premium_manager,
-                    )
+                    with transaction.atomic():
+                        UserStarPassClaim.objects.create(
+                            user_pass=usp, tier=tier, track="PREMIUM"
+                        )
+                        r_txt = grant_reward(
+                            locked_user,
+                            tier.premium_reward_type,
+                            amount=tier.premium_amount,
+                            pack=tier.premium_pack,
+                            card=tier.premium_card,
+                            logo=tier.premium_logo,
+                            manager=tier.premium_manager,
+                        )
                     claimed_lines.append(f"Lv.{tier.level} (⭐ Premium): {r_txt}")
                     existing_claims.add((tier.id, "PREMIUM"))
                     if not claim_all:

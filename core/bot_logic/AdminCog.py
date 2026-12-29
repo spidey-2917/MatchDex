@@ -2127,15 +2127,15 @@ class AdminCog(commands.Cog, name="Admin"):
         )
 
 
-    @admin_group.command(name="dm", description="Send a DM to all registered users (Root Owner only)")
+    @admin_group.command(name="dm", description="Send a DM to all registered users who have bot DMs enabled")
     @app_commands.describe(message="The message to send to everyone")
     async def admin_dm(self, interaction: discord.Interaction, message: str):
-        if not await self.check_root_owner(interaction):
+        if not await self.check_admin(interaction):
             return
             
         @sync_to_async
         def get_user_count():
-            return DiscordUser.objects.count()
+            return DiscordUser.objects.filter(dms_enabled=True).count()
             
         count = await get_user_count()
         est_seconds = count * 1.5
@@ -2152,8 +2152,8 @@ class AdminCog(commands.Cog, name="Admin"):
                 self._started = False
 
             async def interaction_check(self, btn_interaction: discord.Interaction) -> bool:
-                if btn_interaction.user.id != invoker_id or not await self.bot.is_root_owner(btn_interaction.user):
-                    await btn_interaction.response.send_message("❌ Only the invoking Root Owner can confirm this.", ephemeral=True)
+                if btn_interaction.user.id != invoker_id or not await self.bot.is_admin(btn_interaction.user):
+                    await btn_interaction.response.send_message("❌ Only the invoking Bot Admin can confirm this.", ephemeral=True)
                     return False
                 return True
                 

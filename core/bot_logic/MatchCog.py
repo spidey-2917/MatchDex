@@ -281,18 +281,19 @@ async def check_and_grant_sim_milestones(
                 if ms.id in already_ids:
                     continue
                 try:
-                    UserSimTrophyMilestoneClaim.objects.create(
-                        user=locked_user, season_id=season_id, milestone=ms
-                    )
-                    r_txt = grant_reward(
-                        locked_user,
-                        ms.reward_type,
-                        amount=ms.amount,
-                        pack=ms.pack,
-                        card=ms.card,
-                        logo=ms.logo,
-                        manager=ms.manager,
-                    )
+                    with transaction.atomic():
+                        UserSimTrophyMilestoneClaim.objects.create(
+                            user=locked_user, season_id=season_id, milestone=ms
+                        )
+                        r_txt = grant_reward(
+                            locked_user,
+                            ms.reward_type,
+                            amount=ms.amount,
+                            pack=ms.pack,
+                            card=ms.card,
+                            logo=ms.logo,
+                            manager=ms.manager,
+                        )
                     granted.append((ms.name, ms.required_trophies, r_txt))
                     already_ids.add(ms.id)
                 except IntegrityError:

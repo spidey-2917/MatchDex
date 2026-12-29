@@ -66,11 +66,7 @@ class CatchModal(discord.ui.Modal, title="Catch Player"):
         return True
 
     async def on_submit(self, interaction: discord.Interaction):
-        bot = interaction.client
-        if hasattr(bot, "blacklist_check"):
-            if not await bot.blacklist_check(interaction):
-                return
-
+        # Synchronous atomic check-and-lock BEFORE any await so the first submitter ALWAYS wins!
         if self.view_instance.caught:
             await interaction.response.send_message(
                 f"{interaction.user.mention} RIP Bro Someone else got it !!"
@@ -86,14 +82,11 @@ class CatchModal(discord.ui.Modal, title="Catch Player"):
         words = max(len(guessed), 1) / 5.0
         wpm = (words / elapsed_time) * 60.0
 
-        if wpm > 75.0:
+        if wpm > 160.0:
             await interaction.response.send_message(
                 f"{interaction.user.mention} Stop that Autofill lil bro you ain't tuff with that"
             )
             return
-
-        guessed = self.player_name.value.strip().lower()
-        actual = self.card_template.name.lower()
 
         if guessed == actual:
             self.view_instance.caught = True
@@ -245,11 +238,6 @@ class SignManagerModal(discord.ui.Modal, title="Sign Manager"):
         return True
 
     async def on_submit(self, interaction: discord.Interaction):
-        bot = interaction.client
-        if hasattr(bot, "blacklist_check"):
-            if not await bot.blacklist_check(interaction):
-                return
-
         if self.view_instance.caught:
             await interaction.response.send_message(
                 f"{interaction.user.mention} Too late! Someone else already signed this manager."
@@ -384,11 +372,6 @@ class ClaimLogoModal(discord.ui.Modal, title="Claim Club Crest"):
         return True
 
     async def on_submit(self, interaction: discord.Interaction):
-        bot = interaction.client
-        if hasattr(bot, "blacklist_check"):
-            if not await bot.blacklist_check(interaction):
-                return
-
         if self.view_instance.caught:
             await interaction.response.send_message(
                 f"{interaction.user.mention} Too late! Someone else already claimed this crest."
@@ -535,11 +518,6 @@ class DroppedCatchModal(discord.ui.Modal, title="Catch Dropped Card"):
         return True
 
     async def on_submit(self, interaction: discord.Interaction):
-        bot = interaction.client
-        if hasattr(bot, "blacklist_check"):
-            if not await bot.blacklist_check(interaction):
-                return
-
         if self.view_instance.caught:
             await interaction.response.send_message(
                 f"{interaction.user.mention} RIP Bro Someone else got it !!", ephemeral=True
